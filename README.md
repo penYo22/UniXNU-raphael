@@ -16,13 +16,19 @@ Redmi K20 Pro（`raphael`，SM8150）的 UniXNU 引导镜像构建产物。
 - `RAPHAEL_STORAGE_REPORT`（BootManager 里的存储诊断报告，会故意冻屏 300 秒等待拍照）
 - 自研的 `RaphaelUfsDxe`（还在调试，会复位机器；这一版回退到厂商 `UFSDxe`）
 
+菜单标题也改回了项目名：payload 卷里 `EFI/UniXNU/unixnu.toml` 的 `[ui] title`
+从 `"Redmi K20 Pro"` 改回内置默认值 `"UniXNU"`。`Ui.c` 里只有 title 与 `UniXNU`
+不同时才会在 logo 下面再画一行像素标题，所以现在顶部只剩 logo 上的 UniXNU 字样。
+
 ## 验证
 
 刷入后实际开机画面（`fastboot boot boot.img`，面板上不再出现白/红全屏）：
 
 ![UniXNU 菜单](https://github.com/penYo22/UniXNU-raphael/releases/download/boot-20261108/menu-raphael.jpg)
 
-能看到的：标题 `Redmi K20 Pro`、配置 `\EFI\UniXNU\unixnu.toml` 读取成功、
+能看到的：顶部只有 logo 上的 `UniXNU` 字样（`[ui] title` 用的是内置默认值，
+`Ui.c` 里只有 title 与 `UniXNU` 不同时才额外画一行像素标题，所以这里不再有多余的大字）、
+配置 `\EFI\UniXNU\unixnu.toml` 读取成功、
 `Restart / Power off / Tools / Return to firmware` 四项、`Up/Down: select`、`Enter: boot`、
 `1-9: boot entry`、`Esc: stop timer`，以及 `drivers 0 loaded / 0 failed`、`acpi 0`。
 
