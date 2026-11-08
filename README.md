@@ -16,6 +16,20 @@ Redmi K20 Pro（`raphael`，SM8150）的 UniXNU 引导镜像构建产物。
 - `RAPHAEL_STORAGE_REPORT`（BootManager 里的存储诊断报告，会故意冻屏 300 秒等待拍照）
 - 自研的 `RaphaelUfsDxe`（还在调试，会复位机器；这一版回退到厂商 `UFSDxe`）
 
+## 验证
+
+刷入后实际开机画面（`fastboot boot boot.img`，面板上不再出现白/红全屏）：
+
+![UniXNU 菜单](https://github.com/penYo22/UniXNU-raphael/releases/download/boot-20261108/menu-raphael.jpg)
+
+能看到的：标题 `Redmi K20 Pro`、配置 `\EFI\UniXNU\unixnu.toml` 读取成功、
+`Restart / Power off / Tools / Return to firmware` 四项、`Up/Down: select`、`Enter: boot`、
+`1-9: boot entry`、`Esc: stop timer`，以及 `drivers 0 loaded / 0 failed`、`acpi 0`。
+
+图上那两行 `UsbConfigController: Failed to connect UcsbConfig protocol peripheral handle`
+和 `UsbController Failed Not Found` 是 `RAPHAEL_NO_LATE_VENDOR_DXE` 摘掉 USB 相关 DXE
+之后的正常副作用，不影响菜单操作。
+
 ## 产物
 
 | 文件 | 说明 |
