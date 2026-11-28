@@ -1,97 +1,96 @@
-# UniXNU-raphael
+# UniXNU / iOS 18 on the Redmi K20 Pro (raphael, SM8150)
 
-Redmi K20 Pro（`raphael`，SM8150）的 UniXNU 引导镜像构建产物。
+[![iOS 18.7.8](https://img.shields.io/badge/iOS-18.7.8%20(22H352)-blue)](#status)
+[![kernel](https://img.shields.io/badge/kernel-xnu--11215.81.4%20Heartwood-green)](#status)
+[![GPU](https://img.shields.io/badge/GPU-Adreno%20640%20%2B%20Chlorophyll%2FMesa-orange)](#status)
 
-这份仓库目前**只放可刷的产物**，不含源码。目标是让引导链先稳定下来：
-从 `fastboot boot` 一路走到 UniXNU 菜单，屏幕上不再出现白/红全屏。
+**Fork of [jackyhowh/UniXNU-raphael](https://github.com/jackyhowh/UniXNU-raphael): the iOS 18.7.8 (Heartwood
+xnu-11215.81.4) port for the Redmi K20 Pro / Mi 9T Pro, with the Chlorophyll (Mesa freedreno) GPU compositor
+staged into the root image by CI.**
 
-## 本次修复
+Verified on a real Redmi K20 Pro (`raphael`, SM8150, Adreno 640, 8 CPUs):
 
-`SiliciumPkg/Sec/Sec.c` 里的 bring-up 标记（`RAPHAEL_BRINGUP_MARKERS`）默认关闭。
-它原本会在控制台起来之前把整块面板依次刷成白、红、黑，每色停 300 ms，
-所以每次开机都要闪一下。关掉之后开机直接进 DXE 控制台日志，画面干净。
+| Milestone | Evidence |
+| --- | --- |
+| iOS 18.7.8 boots to the home screen, touch works | GT9886 (patch 0260) |
+| Adreno 640 kernel driver | `sweetgpu=8`: GMU firmware booted (`FW_INIT_RESULT 0xbabeface`), HFI v2 ACKs, zap authenticated, CP NOP/fill tests pass, `SweetAdreno630` published |
+| GPU compositing of the whole UI | `backboardd` links `bgmtl-env.dylib` + `bgmtl-inject.dylib`; `bgmtl-env: BGMTL_BB=1 (Metal)`; `Chlorophyll device registered`; `sweet_fb swaps_s 37` and `kern.sweet_gpu submitted/completed 38513/38513, recoveries 0` |
+| iOS 18 wallpaper on the GPU | `MercuryPosterExtension` + `sweetposterset com.apple.MercuryPoster fluidity.two` |
+| SSH + kernel log over USB | dropbear with this fork's key, kernel log on UDP 5140 |
 
-同一份镜像里还关掉了两处只用于 bring-up 的脚手架：
+CI (`.github/workflows/`): `xnu.yml` builds the kernel, `firmware-only.yml` packs the boot image, `ios18-root.yml`
+builds the Renegade iOS 18 root **and** stages the GPU firmware, Chlorophyll/dylibs, the backboardd compositor and
+the dropbear key into it, `ios18-root-mirror.yml` publishes the 20 GiB image as 1.9 GiB release chunks.
+Bring-up notes and the boot-argument sets that work: **[docs/IOS18.md](docs/IOS18.md)**.
 
-- `RAPHAEL_STORAGE_REPORT`（BootManager 里的存储诊断报告，会故意冻屏 300 秒等待拍照）
-- 自研的 `RaphaelUfsDxe`（还在调试，会复位机器；这一版回退到厂商 `UFSDxe`）
+Known gaps in this fork at the moment: the boot-time crash storm (cryptexd `libimage4` panic → `ReportCrash` +
+`osanalyticshelper` pegging two cores) is mitgated with `SWEET_QUIET=1`; the display path is still `mode=copy`
+(per-frame CPU copy, `sweetfb_direct`/`sweetfb_hw+sweetfb_zc` are being measured).
 
-菜单标题也改回了项目名：payload 卷里 `EFI/UniXNU/unixnu.toml` 的 `[ui] title`
-从 `"Redmi K20 Pro"` 改回内置默认值 `"UniXNU"`。`Ui.c` 里只有 title 与 `UniXNU`
-不同时才会在 logo 下面再画一行像素标题，所以现在顶部只剩 logo 上的 UniXNU 字样。
+---
 
-## 验证
+# UniXNU-raphael: iOS on the Redmi K20 Pro / Mi 9T Pro (`raphael`)
 
-刷入后实际开机画面（`fastboot boot boot.img`，面板上不再出现白/红全屏）：
+Apple's XNU and iOS on the Redmi K20 Pro / Mi 9T Pro (`raphael`, Snapdragon 855 / SM8150, Adreno 640). This fork
+combines two projects:
 
-![UniXNU 菜单](https://github.com/penYo22/UniXNU-raphael/releases/download/boot-20261108/menu-raphael.jpg)
+- **[UniXNU](https://github.com/UniXNU/UniXNU) boot chain** (from the
+  [original UniXNU-raphael](https://github.com/JohnLeeeeeee678/UniXNU-raphael)): Project Aloha UEFI for SM8150 with the
+  UniXNU menu and DarwinBoot, packed as an Android boot image (`firmware-only.yml`, `patches/`, `board.toml`, `scripts/`).
+- **[Bergamota](https://github.com/ry-diffusion/Bergamota) iOS 18 route**: the ios-sweet "Heartwood" kernel
+  (xnu-11215.81.4) with upstream's patch series, ported to raphael (patches 0260-0262), and the tools around it
+  (`xnu/`, `tools/`, `xnu.yml`). Details: **[docs/IOS18.md](docs/IOS18.md)**.
 
-能看到的：顶部只有 logo 上的 `UniXNU` 字样（`[ui] title` 用的是内置默认值，
-`Ui.c` 里只有 title 与 `UniXNU` 不同时才额外画一行像素标题，所以这里不再有多余的大字）、
-配置 `\EFI\UniXNU\unixnu.toml` 读取成功、
-`Restart / Power off / Tools / Return to firmware` 四项、`Up/Down: select`、`Enter: boot`、
-`1-9: boot entry`、`Esc: stop timer`，以及 `drivers 0 loaded / 0 failed`、`acpi 0`。
+The earlier iOS 16.7.16 route (UniXNU / xnu-8796 SWEET kernel, home screen + touch, CPU rendering) is archived on
+branch [`ios16-sweet`](https://github.com/jackyhowh/UniXNU-raphael/tree/ios16-sweet), still buildable from there.
 
-图上那两行 `UsbConfigController: Failed to connect UcsbConfig protocol peripheral handle`
-和 `UsbController Failed Not Found` 是 `RAPHAEL_NO_LATE_VENDOR_DXE` 摘掉 USB 相关 DXE
-之后的正常副作用，不影响菜单操作。
+## Status (2026-11-06)
 
-## 产物
+Tested on a Mi 9T Pro, 6 GB RAM. **iOS 18.7.8 (iPhone XR userland, PAC-stripped) boots from the phone's own boot
+partition to the home screen with GPU compositing.**
 
-| 文件 | 说明 |
-|---|---|
-| `boot.img` | 完整引导镜像：BootShim + `SILICIUM_UEFI.fd` + DTB + 32 MiB payload 卷 |
-| `SILICIUM_UEFI.fd` | Mu-Silicium UEFI 固件卷（0x300000，基址 `0x9FC00000`） |
-| `SHA256SUMS` | 上面两个文件的校验和 |
+| Area | State |
+| --- | --- |
+| Boot chain | Android ABL → Aloha UEFI → UniXNU → DarwinBoot → Heartwood xnu-11215 (`SWEET`, 8 CPUs); flashed to `boot` or `fastboot boot` |
+| Root | iOS 18.7.8 HFS+ root (built with Bergamota's Renegade) on `userdata`, read-write |
+| Touch, buttons | GT9886 (Normandy) touch, PON / volume keys (patch 0260) |
+| GPU | Adreno 640 kernel driver (0261: GMU, HFI v2, GX, zap, CP, governor 257-585 MHz). Chlorophyll (Bergamota's Metal driver over Mesa freedreno, upstream's prebuilt dylibs) as the system compositor and for the iOS 18 wallpaper: home-screen swipes 32 fps (CPU compositing: 10 fps) |
+| Clock, battery | Wall clock from the PM8150 RTC (set once, kept across reboots); live charge level from the PM8150B fuel gauge (0262) |
+| Debug | USB CDC-ECM link to WSL: SSH and the kernel log over UDP (`tools/raphael/usblink.sh`) |
+| Not working | Wi-Fi, Bluetooth, cellular, audio, camera, sensors; Settings > Date & Time hangs |
 
-## 刷入
+## Layout
 
-```sh
-# 只引导一次，不写分区（推荐先这样验证）
-fastboot boot boot.img
+| Path | What |
+| --- | --- |
+| `.github/workflows/xnu.yml` | Kernel build (macOS runner, ~20 min): `xnu/patches-11215` on xnu-11215.81.4, artifact `xnu-kernel` |
+| `.github/workflows/firmware-only.yml` | UEFI + UniXNU + DarwinBoot firmware and a base boot image (`variant=full`) |
+| `xnu/patches-11215/` | Heartwood patch series: upstream Bergamota 0001-0259, raphael 0260 (board, keys, touch), 0261 (A640 GPU), 0262 (RTC, battery) |
+| `xnu/gpu-abi/` | Kernel/userland GPU interface header (SweetAdreno user client) |
+| `tools/raphael/` | `mkboot-raphael.sh` (pack kernel + ADT + boot-args into the base image), `usblink.sh`, touch host test, `bgmtl-env` helper and Chlorophyll staging scripts |
+| `tools/mkadt.py`, `tools/adt-gpufw.py` | Apple Device Tree for raphael (`--board raphael`, from Apple's D22AP tree) and GPU firmware into it |
+| `tools/renegade/` | Bergamota's Renegade (iOS root builder, `pacstrip`); used here for the Chlorophyll staging |
+| `tools/xnu-cc.py` | Re-run single kernel compiles from a CI build log (local syntax checks) |
+| `patches/`, `board.toml`, `scripts/` | UniXNU firmware build (Aloha + UniXNU + DarwinBoot patches, root flashing helpers) |
 
-# 确认没问题再写进 boot 分区
-fastboot flash boot boot.img
-```
+## Building
 
-`boot.img` 头部是 `header_version=1`、`page_size=2048`。
+1. **Kernel:** `gh workflow run xnu.yml -R jackyhowh/UniXNU-raphael --ref main` (also runs on pushes to `main` that
+   touch `xnu/patches-11215`). Download the `xnu-kernel` artifact (`kernel.development.sweet`).
+2. **Firmware / base image:** `firmware-only.yml` with `variant=full` (reuses a kernel artifact from an earlier run;
+   that kernel is replaced in step 4 anyway).
+3. **ADT:** `tools/mkadt.py --board raphael` from Apple's D22AP device tree (taken from Apple's public IPSW, never
+   committed).
+4. **Boot image:** `tools/raphael/mkboot-raphael.sh BASE.img kernel.development.sweet raphael.adt OUT.img` in
+   Linux/WSL, with the boot-args from [docs/IOS18.md](docs/IOS18.md). Try it with `fastboot boot OUT.img` before
+   flashing it to `boot`.
+5. **iOS root:** built with Renegade from Apple's IPSW, privately (it is Apple's operating system and is not
+   published here).
 
-## 当前状态
+Not in this repository and never published: Apple IPSW contents, iOS root images, Apple device trees, the macOS SDK's
+private headers, and Qualcomm firmware (GPU GMU / SQE / zap, taken from the phone's own vendor image).
 
-能走通的部分：
+## Credits and licences
 
-- BootShim → Mu-Silicium UEFI → DXE 派发 → BDS → **UniXNU 菜单**
-- 菜单能从 payload 的 FAT 卷读到 `\EFI\UniXNU\unixnu.toml`
-- ACPI 找到 RSDT，音量键可以在菜单里上下选择
-
-还不能的部分：
-
-- **UFS 没有块设备。** 厂商 `UFSDxe` 在 `UfsSmmuConfigForOtherBootDev()` 返回
-  `EFI_DEVICE_ERROR`，打印 `Config failed, status 0x7` 后直接退出，从不碰控制器。
-  实测交接态是完好的（`CAP 0x1507031F VER 0x300 HCS 0x10F HCE 1 UTRLDBR 0 UTRLRSR 1`），
-  所以自研驱动走"只接管 UTRLBA"的路线，目前仍在调试。
-- **没有内核。** payload 卷里只有 `unixnu.toml`，没有 `Payloads/kernel.macho`，
-  所以菜单里没有可启动的 `xnu` 项。链路跑完后会自动回安卓，这是预期行为。
-
-## 构建
-
-```sh
-cd ~/unixnu
-./unixnu firmware -D ~/UniXNU-raphael --uefi ~/uefi-raphael
-./unixnu bootimg --uefi ~/uefi-raphael \
-  --dtb ~/UniXNU-raphael/evidence/raphael-firmware.dtb \
-  --ramdisk payload-bringup.img -o out/boot.img
-```
-
-## 踩过的坑
-
-1. **固件卷的文件清单来自 `DXE.inc`，不是 `APRIORI.inc`。**
-   `APRIORI DXE { }` 只提供派发顺序；只写在那里的模块不会进 FV，连 GenFfs 都不跑。
-2. **`Build/.../FV/` 会复用旧清单。** 改完 FDF 后 `FVMAIN.inf` 可能还是上一次的，
-   表现为"改了没生效"。每次先 `rm -rf Build/raphaelPkg/DEBUG_CLANGPDB/FV`。
-3. **`Print()` 在 `ConSplitterDxe` 之前会断言死掉**（`UefiLibPrint.c(53): Console != NULL`）。
-4. **`gDxeCoreST->ConOut` 不是活控制台。** DxeCore 自己的日志靠 `DEBUG()`，
-   这个平台的 `DebugLib` 是 `BaseDebugLibSerialPort` + `FrameBufferSerialPortLib`，
-   直接写帧缓冲，光标存在帧缓冲区域末尾，全模块共享。
-5. **断电（黑屏）≠ 复位。** SM8150 受控关机拉低 PS_HOLD，屏幕和 CPU 一起没电；
-   冻结则文字留在屏上。判断死机位置时这是唯一的区分手段。
+See [NOTICE.md](NOTICE.md). Upstream Bergamota and the original UniXNU-raphael carry no licence; their code is
+included here with attribution, and the authors keep all rights to it.

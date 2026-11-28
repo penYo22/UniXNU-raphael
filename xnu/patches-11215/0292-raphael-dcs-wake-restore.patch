@@ -1,0 +1,35 @@
+raphael: restore the saved DCS brightness after display wake
+
+The AMOLED brightness register may not retain the last DCS 0x51 value across
+a display power transition. Once RequestPowerChange turns the display back on,
+re-send the last successful brightness after releasing the framebuffer lock.
+Non-Raphael boards and disabled DCS remain untouched.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -4256,18 +4256,24 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
++			bool changed = false;
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
+ 				fFB->fEmptyBlackArmed = !off;   /* 0233: the first swap after the display comes on may be layerless: black */
+ 				fFB->fFadeStep = 0;
+ 				fFB->fBlackDone = false;
+ 				fFB->fBlOffFailed = false;      /* 0242: every request tries the backlight again */
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
++				changed = true;
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++			if (changed && !off && raphael_dsi_available()) {
++				int error = raphael_dsi_restore_brightness();
++				IOLog("SWEET FB: wake DCS brightness restore: %d\n", error);
++			}
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
+ 		if (args->scalarInputCount >= 1) {
