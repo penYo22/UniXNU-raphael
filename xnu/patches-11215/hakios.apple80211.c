@@ -114,7 +114,7 @@ struct apple80211_channels_info {
 	uint8_t unknown_3[3600];
 } __attribute__((packed));
 
-/* SCAN_REQ (10): 5456 bytes */
+/* Both SCAN_REQ layouts share this prefix through name_count. */
 struct apple80211_scan_request {
 	uint32_t version, bss_type;
 	uint8_t bssid[6], unused_0[2];
@@ -129,9 +129,10 @@ struct apple80211_scan_request {
 	uint64_t flags;
 	uint32_t unused_2;
 	uint32_t name_count;                    /* networks asked for by name, each in 56 bytes */
-	uint8_t names[10][56];
-	uint32_t short_ssid, unused_3;
 };
+
+#define APPLE80211_SCAN_REQ_16_SIZE 5456u
+#define APPLE80211_SCAN_REQ_18_SIZE 5528u
 
 struct apple80211_ssid {
 	uint32_t version, length;
@@ -148,7 +149,8 @@ struct apple80211_scan_multiple_request {
 	uint16_t unused;
 } __attribute__((packed));
 
-/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
+/* SCAN_RESULT (11): iOS 18.7.8 supplies 2264 bytes; write only this iOS 16 prefix.
+ * IO80211 keeps caller-owned state in the extension. CURRENT_NETWORK (103) shares the prefix. */
 struct apple80211_scan_result {
 	uint32_t version;
 	struct apple80211_channel channel;
@@ -200,10 +202,11 @@ _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct a
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
 _Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(struct apple80211_channels_info, number) == 0x32e &&
     offsetof(struct apple80211_channels_info, flags) == 0x12d0, "the channels' description as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
-    offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
-    "the scan request as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
+_Static_assert(sizeof(struct apple80211_scan_request) == 0x1318 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
+    offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, name_count) == 0x1314,
+    "common scan request prefix (16.5 and 18.7.8 build 22H352)");
+_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, bssid) == 28 &&
+    offsetof(struct apple80211_scan_result, elements_length) == 138 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
     offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
     "a scan's result as iOS 16.5 has it");
 _Static_assert(sizeof(struct apple80211_ssid) == 40 && offsetof(struct apple80211_scan_multiple_request, bssid_count) == 0x19c &&
@@ -505,7 +508,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	unsigned unknown = 0;
 	int error;
 
-	if (request->req_len != sizeof(*asked)) {
+	if (request->req_len != APPLE80211_SCAN_REQ_16_SIZE && request->req_len != APPLE80211_SCAN_REQ_18_SIZE) {
 		return EINVAL;
 	}
 	if (!hakios_sta_present()) {
@@ -517,6 +520,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
+	/* Keep the legacy wildcard behavior for filters the station cannot represent. */
 	if (asked->ssid_length <= sizeof(what->ssid)) {
 		what->ssid_length = (uint8_t)asked->ssid_length;
 		memcpy(what->ssid, asked->ssid, asked->ssid_length);
@@ -535,7 +539,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	snprintf(said, said_size, " (a scan: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
 	    "%u more names, flags %#llx)", asked->scan_type, asked->channel_count, unknown, asked->dwell_ms, asked->ssid_length,
-	    asked->name_count, asked->flags);
+	    asked->name_count, (unsigned long long)asked->flags);
 	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
@@ -596,7 +600,8 @@ set_scan_multiple(const struct apple80211req *request, char *said, size_t said_s
 	/* More than 64 requested channels cannot be represented; scan all instead of silently omitting channels. */
 	if (asked->channel_count <= sizeof(what->frequencies) / sizeof(what->frequencies[0])) {
 		for (unsigned i = 0; i < asked->channel_count; i++) {
-			unsigned frequency = channel_frequency(&asked->channels[i]);
+			struct apple80211_channel channel = asked->channels[i];
+			unsigned frequency = channel_frequency(&channel);
 
 			if (frequency != 0) {
 				what->frequencies[what->frequency_count++] = (uint16_t)frequency;

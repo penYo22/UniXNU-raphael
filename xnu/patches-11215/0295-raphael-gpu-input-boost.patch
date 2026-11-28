@@ -1,0 +1,30 @@
+raphael: forward touch bursts to the A640 governor without enabling CPU DVFS
+
+The A640 governor is already active. Its touch hook is never reached because
+the shared debounce state was only initialized on beryllium. Stop before CPU
+domain setup on raphael; the GPU hook retains its normal governor and cap checks.
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -622,7 +622,8 @@ sweet_cpufreq_max(void)
+ 	char arg[16] = "gov";
+ 	thread_t thread;
+ 
+-	if (!sweet_board_beryllium() || cf_started) {
++	bool gpu_only = sweet_board_raphael();
++	if ((!gpu_only && !sweet_board_beryllium()) || cf_started) {
+ 		return;
+ 	}
+ 	cf_started = true;
+@@ -644,6 +645,10 @@ sweet_cpufreq_max(void)
+ 		printf("SWEET CPUFREQ: touch boost %s: hold %u ms, A55 ceiling %u kHz\n", on ? "on" : "off (sweetinputboost=0)",
+ 		    cf_in_ms, cf_in_khz);
+ 	}
++	if (gpu_only) {
++		cf_mode = MODE_OFF;
++		return;
++	}
+ 	(void)PE_parse_boot_argn("sweetcpufreq", arg, sizeof(arg));
+ 	(void)PE_parse_boot_argn("sweetamp", &cf_amp, sizeof(cf_amp));
+ 	(void)PE_parse_boot_argn("sweetamp_prio", &cf_amp_pri, sizeof(cf_amp_pri));
