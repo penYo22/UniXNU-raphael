@@ -99,6 +99,7 @@ struct lx_radio {
 	struct ieee80211_sta *sta;		/* its access point, as the driver knows it */
 	void *sta_memory;
 	struct ieee80211_chanctx_conf *channel;
+	bool channel_added, channel_assigned;
 	struct cfg80211_bss bss;		/* what the driver may ask of the access point's beacon */
 	struct cfg80211_bss_ies bss_elements;
 	volatile int answer;
@@ -798,6 +799,12 @@ to_ethernet(struct sk_buff *skb, bool cipher_header_gone)
 /* A message of the handshake from the access point: answered at once; the keys are for join() to give to the driver. */
 static void eapol_start(struct lx_radio *radio);
 
+static bool
+eapol_start_due(int handshake, unsigned starts, unsigned long long elapsed)
+{
+	return handshake == LX_WPA_NOTHING && starts < 3 && elapsed >= (starts + 1) * 1000000000ull;
+}
+
 static void
 handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
@@ -963,6 +970,8 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 /* ---- the station: an interface, a scan ---------------------------------------------------------------- */
 
 /* The radio started and an interface in station mode on it, as mac80211 brings one up. 0, or an errno. */
+static void station_down(struct lx_radio *radio);
+
 static int
 station_up(struct lx_radio *radio)
 {
@@ -1010,6 +1019,9 @@ station_up(struct lx_radio *radio)
 		}
 	}
 	mutex_unlock(&hw->wiphy->mtx);
+	if (ret != 0) {
+		station_down(radio);
+	}
 	return (-ret);
 }
 
@@ -1401,7 +1413,8 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 	radio->rsn[1] = 20;
 	memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
 	radio->rsn[7] = (uint8_t)group_cipher;
-	radio->rsn[20] = radio->rsn_caps;	/* what the AP asked for: PMF capable, and required only if it says so */
+	/* The PSK path does not install management keys; do not advertise PMF there. */
+	radio->rsn[20] = radio->rsn_caps & ~0xc0;
 	radio->rsn_length = 22;
 	if (radio->sae) {
 		/*
@@ -1467,7 +1480,7 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
  * *group_cipher is then what it ciphers frames to everybody with; else what stands in the way.
  */
 static const char *
-protection(struct lx_radio *radio, const struct lx_target *target, unsigned *group_cipher, bool *sae, bool *h2e)
+protection(struct lx_radio *radio, const struct lx_target *target, int requested, unsigned *group_cipher, bool *sae, bool *h2e)
 {
 	const uint8_t *rsn = element(target->elements, target->elements_length, 48), *at, *end;
 	bool ccmp = false, passphrase = false, offers_sae = false;
@@ -1524,7 +1537,8 @@ protection(struct lx_radio *radio, const struct lx_target *target, unsigned *gro
 		hex[3 * n] = 0;
 		lx_tell("lx: the access point's RSNE (%u bytes): %s\n", rsn[1] + 2, hex);
 	}
-	if (offers_sae) {
+	if (requested == HAKIOS_STA_WPA3_SAE) {
+		if (!offers_sae) return "the requested SAE AKM is not offered";
 #ifdef LX_HAVE_SAE
 		if (end - at < 2 || !(at[0] & 0x80)) return "SAE requires management frame protection";
 		at += 2;
@@ -1539,7 +1553,7 @@ protection(struct lx_radio *radio, const struct lx_target *target, unsigned *gro
 		*sae = true; *h2e = rsnx && rsnx[1] >= 1 && (rsnx[2] & 0x20);
 		return NULL;
 #else
-		if (!passphrase) return "SAE support is not built";
+		return "SAE support is not built";
 #endif
 	}
 	if (!passphrase) {
@@ -1572,20 +1586,36 @@ key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwis
 	mutex_lock(&radio->wiphy->mtx);
 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
 	mutex_unlock(&radio->wiphy->mtx);
+	lx_tell("lx: install %s CCMP key: %d\n", pairwise ? "pairwise" : "group", *error);
+	if (*error) {
+		/* ath10k publishes peer->keys only after a successful CCMP install. */
+		explicit_bzero(conf->key, 16);
+		kfree(conf);
+		return NULL;
+	}
 	return (conf);
 }
 
 static void
-key_drop(struct lx_radio *radio, struct ieee80211_key_conf **conf, bool pairwise)
+key_forget(struct ieee80211_key_conf **conf)
 {
 	if (*conf != NULL) {
-		mutex_lock(&radio->wiphy->mtx);
-		radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
-		mutex_unlock(&radio->wiphy->mtx);
 		explicit_bzero((*conf)->key, 16);
 		kfree(*conf);
 		*conf = NULL;
 	}
+}
+
+static int
+key_drop(struct lx_radio *radio, struct ieee80211_key_conf **conf, bool pairwise)
+{
+	if (*conf == NULL) return 0;
+	mutex_lock(&radio->wiphy->mtx);
+	int ret = radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
+	mutex_unlock(&radio->wiphy->mtx);
+	/* ath10k still references the key if removal failed. Retain it until peer/driver teardown. */
+	if (!ret) key_forget(conf);
+	return ret;
 }
 
 /* The access point has changed the group's key (it does every so often): the new one to the driver, the old one gone. */
@@ -1598,8 +1628,9 @@ group_rekey(struct work_struct *work)
 	if (radio->group_key && radio->group_key->keyidx == radio->wpa.group_index &&
 	    !memcmp(radio->group_key->key, radio->wpa.group, 16)) return;
 	radio->rekeys++;
-	key_drop(radio, &radio->group_key, false);
-	radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &error);
+	error = key_drop(radio, &radio->group_key, false);
+	if (!error)
+		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &error);
 	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
 	if (error) {
 		radio->joined = false;
@@ -1670,9 +1701,14 @@ station_leave(struct lx_radio *radio)
 	}
 	if (radio->channel != NULL) {
 		mutex_lock(&hw->wiphy->mtx);
-		radio->ops->unassign_vif_chanctx(hw, vif, &vif->bss_conf, radio->channel);
+		if (radio->channel_assigned) {
+			radio->ops->unassign_vif_chanctx(hw, vif, &vif->bss_conf, radio->channel);
+		}
 		vif->bss_conf.chanctx_conf = NULL;
-		radio->ops->remove_chanctx(hw, radio->channel);
+		if (radio->channel_added) {
+			radio->ops->remove_chanctx(hw, radio->channel);
+		}
+		radio->channel_assigned = radio->channel_added = false;
 		mutex_unlock(&hw->wiphy->mtx);
 		kfree(radio->channel);
 		radio->channel = NULL;
@@ -1680,6 +1716,11 @@ station_leave(struct lx_radio *radio)
 	if (vif != NULL) {
 		vif->bss_conf.bssid = no_network;
 		bss_changed(radio, BSS_CHANGED_BSSID);
+	}
+	if (radio->pairwise_key || radio->group_key) {
+		station_down(radio);
+		key_forget(&radio->pairwise_key);
+		key_forget(&radio->group_key);
 	}
 	kfree(radio->sta_memory);
 	radio->sta_memory = radio->sta = NULL;
@@ -1765,6 +1806,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	unsigned long long began;
 	unsigned group_cipher = 0, length;
 	int ret, error = 0, answer = ANSWER_NONE;
+	bool restart = false;
 
 	if (name_length == 0 || name_length > sizeof(radio->want)) {
 		return (EINVAL);
@@ -1819,8 +1861,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		/* (a beacon can be heard on the channel next to its own: where it says it is counts) */
 		channel = linuxkpi_ieee80211_get_channel(hw->wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band));
 	}
-	obstacle = protection(radio, target, &group_cipher, &radio->sae, &radio->h2e);
-	if (!obstacle && what->security == HAKIOS_STA_WPA3_SAE && !radio->sae) obstacle = "the requested SAE AKM is not offered";
+	obstacle = protection(radio, target, what->security, &group_cipher, &radio->sae, &radio->h2e);
 	if (!obstacle && radio->sae && (!what->passphrase_length || what->passphrase_length > 63)) obstacle = "SAE needs the original passphrase";
 	lx_tell("lx: the network that is wanted: an access point on channel %u (%u MHz) at %d dBm, capabilities %#x, beacons every "
 	    "%u units; HT %s, VHT %s, WMM %s; %s%s\n", channel != NULL ? channel_of(channel->center_freq) : 0, channel != NULL ?
@@ -1874,13 +1915,16 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	mutex_lock(&hw->wiphy->mtx);
 	ret = radio->ops->add_chanctx(hw, radio->channel);
 	if (ret == 0) {
+		radio->channel_added = true;
 		vif->bss_conf.chanctx_conf = radio->channel;
 		ret = radio->ops->assign_vif_chanctx(hw, vif, &vif->bss_conf, radio->channel);
+		radio->channel_assigned = ret == 0;
 	}
 	mutex_unlock(&hw->wiphy->mtx);
 	lx_tell("lx: the channel is taken, %u MHz wide around %u MHz: %d\n", radio->width, radio->channel->def.center_freq1, ret);
 	if (ret != 0) {
 		error = -ret;
+		restart = ret == -ESHUTDOWN || ret == -ETIMEDOUT;
 		goto out;
 	}
 
@@ -2011,28 +2055,21 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	 * Some access points wait for the station before they begin the four-way handshake. An
 	 * EAPOL-Start says "we are here": version 1, type 1 (Start), no body.
 	 */
-	if (lx_os_option("wifi_no_eapol_start") == 0) {
-		lx_tell("lx: sending EAPOL-Start (sent %u, lost %u)\n", radio->sent, radio->sent_lost);
-		eapol_start(radio);
-		lx_tell("lx: EAPOL-Start send returned (sent %u, lost %u)\n", radio->sent, radio->sent_lost);
-	}
-
-	/* the handshake: the access point begins it; its messages come in as frames and are answered where they come in */
+	bool may_start = lx_os_option("wifi_no_eapol_start") == 0;
 	began = lx_os_nanoseconds();
+	unsigned starts = 0;
 	lx_os_lock();
-	unsigned heartbeats = 0;
 	while (radio->handshake != LX_WPA_KEYS && radio->handshake != LX_WPA_BAD && radio->answer != ANSWER_GONE &&
 	    lx_os_nanoseconds() - began < 8000000000ull) {
-		lx_os_sleep(&radio->handshake, 20 * 1000000ull);
-		if (++heartbeats % 5 == 0) {
-			lx_tell("lx: waiting for the handshake: %u mgmt frames, %u unicast, %u group, %u eapol in %llu ms\n",
-			    radio->mgmt, radio->received, radio->received_group, radio->eapol,
-			    (lx_os_nanoseconds() - began) / 1000000ull);
-			/* the start is retried every second, as a supplicant does (three tries) */
-			if (heartbeats <= 15 && lx_os_option("wifi_no_eapol_start") == 0) {
-				eapol_start(radio);
-			}
+		/* Give the AP time to initiate. Never restart an exchange that has already advanced. */
+		if (may_start && eapol_start_due(radio->handshake, starts, lx_os_nanoseconds() - began)) {
+			starts++;
+			lx_os_unlock();
+			eapol_start(radio);
+			lx_os_lock();
+			continue;
 		}
+		lx_os_sleep(&radio->handshake, 20 * 1000000ull);
 	}
 	lx_os_unlock();
 	if (radio->handshake != LX_WPA_KEYS) {
@@ -2051,11 +2088,9 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	if (ret == 0) {
 		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &ret);
 	}
-	lx_tell("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
-	    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,
-	    radio->wpa.group_length, ret);
 	if (ret != 0 || (ret = station_state(radio, IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED)) != 0) {
-		error = -ret;
+		error = ret < 0 ? -ret : ENOTSUP;
+		restart = ret == -ETIMEDOUT || ret == -ESHUTDOWN;
 		goto out;
 	}
 	radio->reached = IEEE80211_STA_AUTHORIZED;
@@ -2068,6 +2103,10 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	return (0);
 out:
 	station_leave(radio);
+	if (restart && radio->vif != NULL) {
+		/* The state of the firmware key table is unknown; the next join needs a fresh vdev. */
+		station_down(radio);
+	}
 	return (error);
 }
 

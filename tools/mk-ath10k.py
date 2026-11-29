@@ -134,7 +134,7 @@ def driver_build():
                                'linux-7.0.14/drivers/net/wireless/ath/regd_common.h',
                                'linux-7.0.14/drivers/net/wireless/ath/dfs_pattern_detector.h',
                                'linux-7.0.14/drivers/net/wireless/ath/spectral_common.h',
-                               'linux-7.0.14/drivers/net/wireless/ath/ath.h'], [W / 'ath10k/patches/icnss-bootstrap.patch'])
+                               'linux-7.0.14/drivers/net/wireless/ath/ath.h'], sorted((W / 'ath10k/patches').glob('*.patch')))
     objdir = B / 'obj'; objdir.mkdir(exist_ok=True)
     flags = shlex.split(os.environ.get('CC', 'clang')) + ['-target', TARGET, '-mkernel',
         '-mgeneral-regs-only', '-fno-builtin', '-fno-common', '-ffreestanding', '-fno-strict-aliasing',

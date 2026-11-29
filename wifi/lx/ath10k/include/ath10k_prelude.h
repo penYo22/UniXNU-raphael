@@ -8,4 +8,5 @@ DEFINE_LOCK_GUARD_1(spinlock_bh, spinlock_t,
 struct net_device;
 void netif_threaded_enable(struct net_device*);
 struct device;
+void lx_tell(const char *, ...);
 void *devm_memremap(struct device*,unsigned long,size_t,unsigned long);

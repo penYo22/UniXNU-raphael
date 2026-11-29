@@ -1,0 +1,21 @@
+--- a/ath10k/htt_rx.c
++++ b/ath10k/htt_rx.c
+@@ -4179,6 +4179,8 @@
+ 			  __le16_to_cpu(ev->peer_id),
+ 			  !!(ev->flags & HTT_SECURITY_IS_UNICAST),
+ 			  MS(ev->flags, HTT_SECURITY_TYPE));
++		lx_tell("lx: HTT %s security indication\n",
++			ev->flags & HTT_SECURITY_IS_UNICAST ? "unicast" : "multicast");
+ 		complete(&ar->install_key_done);
+ 		break;
+ 	}
+--- a/ath10k/wmi.c
++++ b/ath10k/wmi.c
+@@ -5339,6 +5339,7 @@
+ 						struct sk_buff *skb)
+ {
+ 	ath10k_dbg(ar, ATH10K_DBG_WMI, "WMI_VDEV_INSTALL_KEY_COMPLETE_EVENTID\n");
++	lx_tell("lx: WMI install-key event\n");
+ }
+ 
+ void ath10k_wmi_event_inst_rssi_stats(struct ath10k *ar, struct sk_buff *skb)
