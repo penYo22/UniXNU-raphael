@@ -247,7 +247,16 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		/* wifid probes media before ath10k reports association/link-up. The
 		 * radio is already initialized at this point; report an active 802.11
 		 * medium so WiFiManager does not leave its availability promise pending. */
-		media_request->ifm_status = IFM_AVALID | (n->link->wireless ? IFM_ACTIVE : (n->up ? IFM_ACTIVE : 0));
+		media_request->ifm_status = IFM_AVALID;
+		if (n->up) {
+			media_request->ifm_status |= IFM_ACTIVE;
+		} else if (n->link->wireless) {
+			char who[32] = "";
+			proc_selfname(who, sizeof(who));
+			if (strcmp(who, "wifid") == 0) {
+				media_request->ifm_status |= IFM_ACTIVE;
+			}
+		}
 		if (list != USER_ADDR_NULL && media_request->ifm_count > 0) {
 			error = copyout(media, list, sizeof(media));
 		}
@@ -276,9 +285,9 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 static void
 net_link_event(ifnet_t ifp, uint32_t code)
 {
-	_Alignas(struct kern_event_msg) char message[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)] = { 0 };
+	_Alignas(struct kern_event_msg) char message[KEV_MSG_HEADER_SIZE + sizeof(struct net_event_data)] = { 0 };
 	struct kern_event_msg *header = (struct kern_event_msg *)message;
-	struct net_event_data *about = (struct net_event_data *)(header + 1);
+	struct net_event_data *about = (struct net_event_data *)(message + KEV_MSG_HEADER_SIZE);
 
 	header->total_size = sizeof(message);
 	header->vendor_code = KEV_VENDOR_APPLE;
@@ -393,7 +402,7 @@ hakios_net_attach(const struct hakios_net_link *link)
 	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
 	ifnet_set_mtu(ifp, ETHERMTU);
 	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX |
-	    (link->wireless && link->up ? (IFF_UP | IFF_RUNNING) : 0), 0xffff);
+	    (link->wireless ? (IFF_UP | IFF_RUNNING) : 0), 0xffff);
 	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
 	ifnet_set_offload(ifp, 0);
 	error = ifnet_attach(ifp, NULL);

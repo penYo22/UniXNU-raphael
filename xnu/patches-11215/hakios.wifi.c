@@ -5542,10 +5542,6 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 			tell("wifi: the radio's DSP is up and linked, %llu ms in; now the driver\n", (now_us() - began) / 1000);
 		}
 		if (steps[step - 1]()) {
-			if (step == 15 && hakios_is_raphael()) {
-				lx_os_net_link(1);
-				printf("wifi: raphael link-up announced after step 15\\n");
-			}
 			done = step;
 		} else {
 			failed = step;
@@ -5556,9 +5552,6 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	if (failed == 0) {
 		tell("wifi: THE RADIO IS UP, %llu.%llu s after the kernel began on it\n", (now_us() - began) / 1000000,
 		    (now_us() - began) / 100000 % 10);
-		/* The ath10k glue never sends a link-up callback after firmware start.
-		 * wifid sees en0 as 802.11 but inactive and leaves WiFiManager unavailable. */
-		lx_os_net_link(1);
 		hakios_io80211_stub_start();
 		join_given(began);
 	} else {

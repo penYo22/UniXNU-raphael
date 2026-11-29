@@ -1,0 +1,155 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a45324e..1f60c1f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -677,8 +677,8 @@ public:
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
+-	void presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+-	    int32_t dx, int32_t dy, int32_t w, int32_t h);
++	bool presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
++	    int32_t dx, int32_t dy, int32_t w, int32_t h, bool blend, bool &full);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -1132,7 +1132,7 @@ sweet_fb_shot_copy(uint8_t *dst, size_t cap, uint32_t scale, uint32_t *ow, uint3
+ 	 * fScanoutMaps[] owns the reference to that surface, so the pointer is borrowed here and must
+ 	 * not be released -- releasing it would drop a reference this path never took.
+ 	 */
+-	if (fb->fScanoutPin[0] != 0) {
++	if (fb->fZcFront && fb->fScanoutPin[0] != 0) {
+ 		for (unsigned i = 0; i < SWEET_SCANOUT_MAPS; i++) {
+ 			if (fb->fScanoutMaps[i].s != NULL && fb->fScanoutMaps[i].iova == fb->fScanoutPin[0]) {
+ 				s = fb->fScanoutMaps[i].s;
+@@ -1410,6 +1410,7 @@ AppleCLCD::swapFired(OSObject *owner, IOTimerEventSource *)
+ 
+ 	fb->quietConsole();
+ 	if (fb->zcPresent(fb->fEarlyRec, get32(fb->fEarlyRec, 0x104))) {
++		fb->fEmptyBlackArmed = false;
+ 		sweet_hold_release(taken);      /* zcPresent holds the surface itself until its frame latched */
+ 		fb->latchWatch();
+ 		return;
+@@ -3806,13 +3807,14 @@ AppleCLCD::presentCanvas(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+  * into the panel with nearest-neighbour sampling: every panel pixel picks
+  * the logical pixel it covers, so taps map back exactly (SweetHID.cpp).
+  */
+-void
++bool
+ AppleCLCD::presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+-    int32_t dx, int32_t dy, int32_t w, int32_t h)
++    int32_t dx, int32_t dy, int32_t w, int32_t h, bool blend, bool &full)
+ {
+-	if (s->elementWidth != 1 || s->elementHeight != 1 || s->memory == NULL ||
++	full = false;
++	if (src == 0 || s->elementWidth != 1 || s->elementHeight != 1 || s->memory == NULL ||
+ 	    (s->bytesPerElement && s->bytesPerElement != 4)) {
+-		return;
++		return false;
+ 	}
+ 	/* clip the logical rect to the surface and the logical display */
+ 	if (w > (int32_t)s->width - sx) {
+@@ -3828,11 +3830,11 @@ AppleCLCD::presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+ 		h = (int32_t)fLogicalH - dy;
+ 	}
+ 	if (w <= 0 || h <= 0) {
+-		return;
++		return false;
+ 	}
+ 	uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow + (uint64_t)(sx + w) * 4;
+ 	if (last + s->wrapDelta > s->memory->getLength()) {      /* wrapDelta: client memory (topaz 0132) */
+-		return;
++		return false;
+ 	}
+ 	if (!(fBarsMask & (1u << fDrawIdx)) && (fPadX > 0 || fPadY > 0)) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
+@@ -3851,7 +3853,7 @@ AppleCLCD::presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+ 		py1 = (int32_t)fHeight;
+ 	}
+ 	if (px0 < 0 || py0 < 0 || px1 <= px0 || py1 <= py0) {
+-		return;
++		return false;
+ 	}
+ 	for (int32_t px = px0; px < px1; px++) {
+ 		int32_t lx = (int32_t)((uint64_t)(px - fPadX) * fScaleXDen / fScaleXNum) - dx;
+@@ -3865,10 +3867,32 @@ AppleCLCD::presentScaled(SweetSurface *s, uintptr_t src, int32_t sx, int32_t sy,
+ 		const uint32_t *srow = (const uint32_t *)(base + (uint64_t)(sy + ly) * s->bytesPerRow);
+ 		volatile uint32_t *drow = (volatile uint32_t *)(fDraw + (uint64_t)py * fRowBytes) + px0;
+ 		int32_t n = px1 - px0;
++		if (blend) {
++			for (int32_t i = 0; i < n; i++) {
++				const uint32_t p = srow[fXMap[i]], a = p >> 24;
++				if (a == 0) {
++					continue;
++				}
++				if (a == 255) {
++					drow[i] = p;
++					continue;
++				}
++				uint32_t bg = drow[i], out = 0xff000000;
++				for (unsigned shift = 0; shift < 24; shift += 8) {
++					unsigned channel = ((p >> shift) & 255) +
++					    ((((bg >> shift) & 255) * (255 - a) + 127) / 255);
++					out |= (channel < 255 ? channel : 255u) << shift;
++				}
++				drow[i] = out;
++			}
++			continue;
++		}
+ 		for (int32_t i = 0; i < n; i++) {
+ 			drow[i] = srow[fXMap[i]];
+ 		}
+ 	}
++	full = dx == 0 && dy == 0 && w == (int32_t)fLogicalW && h == (int32_t)fLogicalH;
++	return true;
+ }
+ 
+ void
+@@ -3944,6 +3968,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		fBarsMask |= (uint8_t)(1u << fDrawIdx);      /* its scaling bars are black too */
+ 	}
+ 
++	bool baseDrawn = false, composited = false;
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -4006,7 +4031,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 			continue;
+ 		}
+ 		if (fScale != 0) {
+-			presentScaled(s, src, sx, sy, dx, dy, w, h);
++			bool full;
++			bool blend = fScanout && baseDrawn && s->pixelFormat == SWEET_FB_FORMAT_BGRA;
++			if (presentScaled(s, src, sx, sy, dx, dy, w, h, blend, full)) {
++				composited |= blend;
++				baseDrawn |= full;
++			}
+ 			s->release();
+ 			continue;
+ 		}
+@@ -4055,6 +4085,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	if (fFlip) {
+ 		scanTo(back);
++	} else if (composited && fScanoutOn && sweet_scanout_panel() == 0) {
++		/* The scaled layers are in fPixels, not in the last direct IOSurface. */
++		fZcFront = false;
++		fLastFlush = sweet_scanout_flush_bits();
++		fLatchSeenAbs = 0;
++		__atomic_store_n(&fSwapScanID, fCurSwapID, __ATOMIC_RELEASE);
+ 	}
+ 	uint64_t tcpd = mach_absolute_time() - tcp0;
+ 	uint64_t tcpx = (fSt.latchWaitAbs - tlw0) + (fHudDrawAbs - thd0);      /* latch waits and the HUD are not the copy */
+@@ -4264,7 +4300,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fFadeStep = 0;
+ 				fFB->fBlackDone = false;
+ 				fFB->fBlOffFailed = false;      /* 0242: every request tries the backlight again */
+-				fFB->fDirty = true;     /* on: redraw the latest frame */
++				/* Consumed records no longer own their IOSurfaces. On direct
++				 * scanout, only a real queued swap may schedule a redraw. */
++				if (!fFB->fScanout) {
++					fFB->fDirty = true;
++				}
+ 				changed = true;
+ 			}
+ 			IOLockUnlock(fFB->fLock);
