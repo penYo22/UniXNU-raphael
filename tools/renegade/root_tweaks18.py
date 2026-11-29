@@ -872,6 +872,14 @@ def bgmtl_arm(root):
         os.makedirs(os.path.dirname(arm), exist_ok=True)
         with open(arm, 'w') as f:
             f.write('armed by renegade bgmtl (RENEGADE_BGMTL_ARM=0 to ship it inert)\n')
+        if os.environ.get('RENEGADE_BGMTL_SYNC') == '1':
+            # Mercury can hand the wallpaper to the compositor before rendering finishes.
+            sync = os.path.join(os.path.dirname(arm), 'bgmtl.sync')
+            try:
+                with open(sync, 'xb'):
+                    pass
+            except FileExistsError:
+                pass
         print('bgmtl: /private/var/tmp/bgmtl.arm written: Mercury renders through BGMTLDevice at boot (dead-man and kill switch bgmtl.off apply)')
 
 

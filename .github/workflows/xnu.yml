@@ -24,6 +24,10 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      upload_buildtree:
+        description: Also package and upload the diagnostic XNU source/build tree
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -199,6 +203,7 @@ jobs:
           ls -l xnu-deps/build/ath10k/out/ath10k.o
 
       - name: Build
+        id: kernel
         working-directory: dxb
         env:
           # keep going after errors so one run reports every compile failure
@@ -268,7 +273,7 @@ jobs:
           key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Package build tree for local compiles
-        if: always()
+        if: ${{ !cancelled() && inputs.upload_buildtree }}
         run: |
           # Generated headers, config option headers, mig output and the patched (APSL) source: enough to re-run a
           # compile command from the log locally. Public repo: the macOS SDK's private Kernel.framework headers
@@ -279,24 +284,31 @@ jobs:
             -C dxb build/xnu.obj fakeroot/usr/local/include xnu
           ls -la buildtree.tgz
 
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - name: Upload requested diagnostic build tree
+        uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && inputs.upload_buildtree }}
         with:
           name: xnu-buildtree
           path: buildtree.tgz
+          if-no-files-found: error
           retention-days: 7
 
       - name: Collect
         if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.kernel.outcome }}
         run: |
           mkdir -p out
-          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
-          ls -la out
-          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+          if [ "$BUILD_OUTCOME" = success ]; then
+            cp -R dxb/fakeroot/System/Library/Kernels/. out/
+            name=$(printf 'kernel.%s.%s' "$KERNEL_CONFIG" "$MACHINE_CONFIG" | tr '[:upper:]' '[:lower:]')
+            (cd out && test -f "$name" && test -s "$name" && shasum -a 256 "$name" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+          fi
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload kernel and build logs
+        uses: actions/upload-artifact@v4
         if: always()
         with:
           name: xnu-kernel
           path: out/
-          if-no-files-found: warn
+          if-no-files-found: error

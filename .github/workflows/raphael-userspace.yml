@@ -1,0 +1,45 @@
+name: Raphael iOS userspace
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'codex/raphael-*']
+    paths:
+      - '.github/workflows/raphael-userspace.yml'
+      - 'tools/raphael/en0-service/**'
+      - 'tools/renegade/root_tweaks18.py'
+      - 'tools/renegade/tests/test_bgmtl_sync.py'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install cross linker if needed
+        run: |
+          if ! command -v clang || ! command -v ld64.lld; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+      - name: Test DHCP matching and wallpaper sync policy
+        run: |
+          cc -std=c11 tools/raphael/en0-service/test.c -ldl -o "$RUNNER_TEMP/en0-test"
+          "$RUNNER_TEMP/en0-test"
+          python3 tools/renegade/tests/test_bgmtl_sync.py
+      - name: Build iOS 18 arm64 utility
+        run: |
+          mkdir out
+          sh tools/raphael/en0-service/build.sh out/en0-service
+          file out/en0-service | grep -F 'Mach-O 64-bit arm64 executable'
+          (cd out && sha256sum en0-service > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raphael-ios18-en0-service
+          path: out/
+          if-no-files-found: error
