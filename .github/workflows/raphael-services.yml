@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Test USB service order and existing DHCP filtering
         run: |
           python3 -m unittest discover -s tools/renegade/tests -p test_usbnet_order.py -v
@@ -34,8 +36,9 @@ jobs:
           otool -L out/raphael-network-order
           cp tools/raphael/network-order/README.md out/
           git rev-parse HEAD > out/COMMIT
-          git show --format=fuller --binary HEAD -- tools/raphael/network-order tools/renegade/root_tweaks18.py tools/renegade/tests/test_usbnet_order.py .github/workflows/raphael-services.yml > out/source.patch
-          (cd out && shasum -a 256 raphael-network-order source.patch COMMIT README.md > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+          echo d7bcdb645a7c9db971e6528b8078c268ab5b0a31 > out/BASE_COMMIT
+          git diff --binary "$(cat out/BASE_COMMIT)" HEAD -- tools/raphael/network-order tools/renegade/root_tweaks18.py tools/renegade/tests/test_usbnet_order.py .github/workflows/raphael-services.yml > out/source.patch
+          (cd out && shasum -a 256 raphael-network-order source.patch COMMIT BASE_COMMIT README.md > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: raphael-network-repair
