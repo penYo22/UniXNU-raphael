@@ -21,18 +21,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install cross linker if needed
+      - name: Check LLVM 18 toolchain
         run: |
-          if ! command -v clang || ! command -v ld64.lld; then
+          if ! command -v clang-18 || ! command -v lld-18; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends clang lld
+            sudo apt-get install -y --no-install-recommends clang-18 lld-18
           fi
+          clang-18 --version
+          lld-18 -flavor darwin --version
       - name: Test DHCP matching and wallpaper sync policy
         run: |
           cc -std=c11 tools/raphael/en0-service/test.c -ldl -o "$RUNNER_TEMP/en0-test"
           "$RUNNER_TEMP/en0-test"
           python3 tools/renegade/tests/test_bgmtl_sync.py
       - name: Build iOS 18 arm64 utility
+        env:
+          CLANG: clang-18
+          LLD: lld-18
         run: |
           mkdir out
           sh tools/raphael/en0-service/build.sh out/en0-service
