@@ -1,0 +1,44 @@
+--- a/iokit/Kernel/arm/SweetNetwork.cpp
++++ b/iokit/Kernel/arm/SweetNetwork.cpp
+@@ -41,6 +41,7 @@
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSString.h>
++#include "../../../bsd/dev/sweet_board.h"
+ 
+ /*
+  * Common base: log which process asks for a user client on any of our
+@@ -256,19 +257,27 @@
+ 	}
+ 	intf->setProperty("IOInterfaceType", 6ULL, 32);         /* IFT_ETHER */
+ 	intf->setProperty("IOBuiltin", kOSBooleanTrue);
+-	intf->setProperty("IOPrimaryInterface", kOSBooleanFalse);
++	const bool primary_wifi = unit == 0 && strcmp(bsd_name, "en0") == 0 && sweet_board_raphael();
++	intf->setProperty("IOPrimaryInterface", primary_wifi ? kOSBooleanTrue : kOSBooleanFalse);
+ 	intf->setProperty("BSD Name", bsd_name);
+ 	intf->setProperty("IOInterfaceNamePrefix", prefix);
+ 	intf->setProperty("IOInterfaceUnit", (unsigned long long)unit, 32);
+-	intf->setProperty("HiddenConfiguration", kOSBooleanTrue);
+ 	intf->setProperty("IO80211InterfaceRole", "Infrastructure");
+ 	intf->setProperty("IOInterfaceName", bsd_name);
+-	sweet_net_set_overrides(intf, ip, mask, router, dns1, dns2);
++	if (!primary_wifi) {
++		intf->setProperty("HiddenConfiguration", kOSBooleanTrue);
++		sweet_net_set_overrides(intf, ip, mask, router, dns1, dns2);
++	}
+ 	bool intf_ok = sweet_net_attach(intf, ctrl);
+ 	ctrl->release();
+ 
+-	IOLog("SWEET NET: IOKit interface %s %s (built-in, pre-configured %s via %s, DNS %s %s, stack %s)\n",
+-	    bsd_name, intf_ok ? "published" : "NOT published", ip, router, dns1, dns2,
+-	    stack_published ? "up" : "missing");
++	if (primary_wifi) {
++		IOLog("SWEET NET: en0 native Wi-Fi service: interface %s\n",
++		    intf_ok ? "published" : "NOT published");
++	} else {
++		IOLog("SWEET NET: IOKit interface %s %s (built-in, pre-configured %s via %s, DNS %s %s, stack %s)\n",
++		    bsd_name, intf_ok ? "published" : "NOT published", ip, router, dns1, dns2,
++		    stack_published ? "up" : "missing");
++	}
+ 	return intf_ok ? 1 : 0;
+ }
