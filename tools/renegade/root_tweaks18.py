@@ -265,8 +265,9 @@ def usbnet(root):
     net = s.setdefault('Network', {})
     net.setdefault('Service', {})[svc] = {'__LINK__': '/NetworkServices/' + svc}
     order = net.setdefault('Global', {}).setdefault('IPv4', {}).setdefault('ServiceOrder', [])
-    if svc not in order:
-        order.insert(0, svc)
+    # USB is also used without host Internet forwarding. Prefer configured
+    # uplinks while retaining the USB service for its directly attached subnet.
+    order[:] = [item for item in order if item != svc] + [svc]
     net.setdefault('Interface', {})
     prefs['CurrentSet'] = '/Sets/' + cur
     save(path, prefs, 0, 0, 0o644)
