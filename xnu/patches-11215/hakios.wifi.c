@@ -168,6 +168,7 @@
 #include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.qmi.h>
 #include <sys/hakios.qrtr.h>
@@ -2932,8 +2933,45 @@ static struct {
 } qrtr_servers[64];
 static uint32_t qrtr_peer;                      /* node 0 is a valid MPSS node */
 static bool qrtr_peer_known;
+static bool qrtr_catalog_overflowed;
 static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos;
 static thread_t link_thread_is;
+
+/* Service announcements stay in the private Wi-Fi log during a normal boot.
+ * Expose the live table without opening a port or asking for a location. */
+static int
+qrtr_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	const size_t capacity = 8192;
+	char *text;
+	size_t used;
+	int error;
+
+	if (req->newptr != USER_ADDR_NULL) return EPERM;
+	text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+	if (text == NULL) return ENOMEM;
+	lck_mtx_lock(&qrtr_lock);
+	used = (size_t)snprintf(text, capacity, "format=1 peer_known=%u peer=%u overflowed=%u\n",
+	    (unsigned)qrtr_peer_known, qrtr_peer, (unsigned)qrtr_catalog_overflowed);
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		if (!qrtr_servers[i].there) continue;
+		/* Five uint32 fields plus labels fit in 128 bytes, even at UINT32_MAX. */
+		if (capacity - used < 128) break;
+		used += (size_t)snprintf(text + used, capacity - used,
+		    "service=%u version=%u instance=%u node=%u port=%u\n",
+		    qrtr_servers[i].service, qrtr_servers[i].instance & 0xff,
+		    qrtr_servers[i].instance >> 8, qrtr_servers[i].node, qrtr_servers[i].port);
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	error = SYSCTL_OUT(req, text, used + 1);
+	kfree_data(text, capacity);
+	return error;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, sweet_qrtr_services,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, qrtr_status_sysctl, "A",
+    "Live modem/DSP QRTR service announcements; reading does not request a position");
 
 /* One datagram out, of any type. */
 static int
@@ -3027,6 +3065,8 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].instance = control->words[1];
 			qrtr_servers[found].node = control->words[2];
 			qrtr_servers[found].port = control->words[3];
+		} else {
+			qrtr_catalog_overflowed = true;
 		}
 		lck_mtx_unlock(&qrtr_lock);
 		printf("wifi: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
@@ -3321,6 +3361,7 @@ link_stop(void)
 	lck_mtx_lock(&qrtr_lock);
 	bzero(qrtr_servers, sizeof(qrtr_servers));
 	qrtr_peer = 0; qrtr_peer_known = false;
+	qrtr_catalog_overflowed = false;
 	lck_mtx_unlock(&qrtr_lock);
 }
 

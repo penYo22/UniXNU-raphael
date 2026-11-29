@@ -57,5 +57,86 @@ python3 tools/raphael/collect-app-display.py \
 
 Run under the WSL account that owns the existing SSH key. The collector reads
 state and logs; it does not reboot, flash, restart services or edit preferences.
-At preparation time the phone was absent from `usbipd list`, WSL had no
-`cdc_ether` interface, and USB SSH timed out. Hardware validation remains pending.
+The cloud build of d7bcdb6 (run 46272562944) has now temporarily booted by
+fastboot. SSH confirms kernel UUID a44edfff-4d4c-3b96-9efa-76f370c511b6.
+Dynamic scrolling frame rate remains unverified.
+
+A Settings watchdog stackshot shows its main thread waiting on
+com.apple.locationd.synchronous. The locationd queues in turn wait on
+com.apple.fairplayd.versioned, throttled by launchd. fairplayd.H2 repeatedly exits
+with status 0. Unloading that job for this boot releases the wait: both main
+threads return to their event loops. This is a reversible workaround for an
+unresponsive dependency, not a GNSS implementation or a persistent service fix.
+
+Safari's fresh SIGABRT occurs during application initialization. Offline
+disassembly maps the throw to NSURL fileURLWithPath:isDirectory: called with the
+icon cache directory derived from the Safari container. Both its app data and
+shared group containers exist; runtime lookup still needs investigation.
+
+## Network Follow-up (2026-11-30, Asia/Shanghai)
+
+The user confirmed that Location Services now opens, while Weather still does
+not locate. They then reported the Wi-Fi no-internet indication. Once en0 had
+obtained a DHCP lease, the primary IPv4 route and DNS still belonged to USB
+Ethernet (ue0), which preceded Wi-Fi in the network service order. Three
+bounded HTTP/HTTPS requests timed out with NSURLErrorDomain -1001.
+
+After backing up preferences, a bounded on-device helper used SCPreferences
+and SCNetworkSetSetServiceOrder to move the existing en0 service to the front.
+All other services were preserved. The committed settings selected the Wi-Fi
+gateway and DNS, USB SSH remained available, and two subsequent probe rounds
+returned HTTP 200 for all three URLs. The Weather domain root redirected to a
+WeatherKit documentation page; this proves reachability, not a successful
+weather-data or location request. No kernel rebuild was needed for this fix.
+Reboot persistence and disappearance of the Wi-Fi UI warning remain untested.
+
+CoreLocation reports that Location Services is enabled, consistent with both
+mobile-user preference files. Cross-bundle authorization queries return zero,
+but the matching cache disassembly shows that internal query failures also
+return zero; this does not establish Weather's effective authorization.
+No permission or coordinates were changed. Weather was suspended in the last
+sample. Remote foreground testing was blocked by automatic approval even
+after the user consented; that command did not execute. A fresh foreground
+Weather test remains necessary before claiming working positioning.
+
+## Cloud network result and GNSS follow-up
+
+Network run 46286979164 completed successfully at f13b0b4e7e4b774b81eb1fb8779b304b6c05cb6d.
+The downloaded arm64 tool passed archive checksums, Mach-O architecture checks
+and cloud codesign verification. Its default read-only mode was also run on
+the handset: en0 was already first, with ue0 retained for USB diagnostics.
+The artifact is a network routing repair, not a GPS repair.
+
+The internal CoreLocation query returned success=0 with output status=-1;
+this confirms that its zero public result must not be read as Weather denial.
+The GPS daemon had never been demanded in the observed boot, and Weather was
+suspended in the latest stackshot. Neither observation establishes a crash.
+
+The UniXNU wiki's `porting/baseband` guide points to UniXNU/QcomBaseband.
+The reference was inspected at dd0199cf3300764ed52b23f4a47761f91fab21a2.
+Its SC7180 / iOS 17 example provides ABM/CommCenter QMUX-to-QRTR integration.
+However, `baseband/coachz_bb_channels.h` explicitly lists `gnss` among the
+channels with no backend: they open and count writes but have no read data.
+This reference is useful for bridge integration; it is not evidence of a
+working GNSS implementation on SM8150 or iOS 18. A LOC-over-QMUX provider path
+must be verified against the matching iOS ABI before changing system services.
+SC7180 IPA register tables and fixed DMA addresses do not apply to Raphael.
+
+The new `kern.sweet_qrtr_services` read-only sysctl reports the existing live
+QRTR server table, including node zero and catalog overflow. It does not open
+QMI clients, send protocol messages, start GNSS or contain coordinates. It is
+diagnostic infrastructure, not the missing GPS bridge. It requires a kernel
+containing this change; an unknown oid on the previous kernel is expected.
+
+```sh
+python3 tools/raphael/test-gps-status.py
+python3 tools/raphael/gps-status.py \
+  --known-hosts /path/to/known-hosts --out gps-status.json
+```
+
+The collector now captures gpsd launch state, possible transport nodes and the
+QRTR catalog. `loc_service_announced` only records a modem service announcement;
+it never sets `gnss_fix_verified` true. An overflow without LOC produces an
+unknown result rather than claiming the modem lacks LOC. No Apple binaries,
+handset diagnostic logs, coordinates, modem calibration or authentication
+credentials are included in source commits.

@@ -73,6 +73,7 @@ jobs:
         run: |
           python3 tools/raphael/check-patch-series.py
           python3 tools/raphael/test-fb-deadlines.py
+          python3 tools/raphael/test-gps-status.py
 
       - name: Fetch build script
         run: |

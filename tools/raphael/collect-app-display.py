@@ -9,14 +9,24 @@ import time
 
 
 SCRIPT = r'''
-export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/var/jb/usr/bin:/var/jb/usr/sbin
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/var/jb/usr/bin:/var/jb/usr/sbin:/usr/local/bin
 printf '\n=== device_time_and_kernel ===\n'
 date -u '+%Y-%m-%dT%H:%M:%SZ'
 sysctl kern.uuid kern.bootargs kern.osrelease
 printf '\n=== application_processes ===\n'
-ps -A -o pid,ppid,stat,%cpu,comm | grep -E 'PID|Safari|WebKit|WebContent|Weather|locationd|backboardd|SpringBoard|configd'
+ps -A -o pid,ppid,stat,%cpu,comm | grep -E 'PID|Safari|WebKit|WebContent|Weather|locationd|Preferences|fairplay|backboardd|SpringBoard|configd'
 printf '\n=== location_service ===\n'
 launchctl print system/com.apple.locationd 2>&1 | head -c 12000
+printf '\n=== gps_service ===\n'
+launchctl print user/501/com.apple.gpsd 2>&1 | head -c 8000
+printf '\n=== gnss_transport ===\n'
+sysctl kern.sweet_qrtr_services 2>&1
+printf '\n=== gnss_device_nodes ===\n'
+for p in /dev/*; do
+    case "$p" in *gps*|*gnss*|*qmi*|*qrtr*|*baseband*) printf '%s\n' "$p" ;; esac
+done
+printf '\n=== location_dependency ===\n'
+launchctl print user/501/com.apple.fairplayd.H2 2>&1 | head -c 12000
 printf '\n=== location_preferences ===\n'
 if command -v defaults >/dev/null 2>&1; then
     defaults read /var/root/Library/Preferences/com.apple.locationd LocationServicesEnabled 2>&1
@@ -40,7 +50,7 @@ while [ "$i" -lt @SAMPLES@ ]; do
 done
 printf '\n=== recent_app_crash_names ===\n'
 for d in /private/var/mobile/Library/Logs/CrashReporter /private/var/root/Library/Logs/CrashReporter; do
-    [ ! -d "$d" ] || find "$d" -type f -mtime -3 \( -iname '*Safari*' -o -iname '*WebKit*' -o -iname '*WebContent*' -o -iname '*locationd*' -o -iname '*Weather*' \) -print
+    [ ! -d "$d" ] || find "$d" -type f -mtime -3 \( -iname '*Safari*' -o -iname '*WebKit*' -o -iname '*WebContent*' -o -iname '*locationd*' -o -iname '*Weather*' -o -iname '*Preferences*' -o -iname '*fairplay*' \) -print
 done
 printf '\n=== recent_app_logs ===\n'
 if command -v log >/dev/null 2>&1; then
@@ -67,7 +77,7 @@ def main():
     command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={args.known_hosts}",
                "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=4", "-o", "ServerAliveCountMax=2",
-               "-i", str(args.key), args.host, "sh -s"]
+               "-i", str(args.key), args.host]
     began = time.monotonic()
     started = datetime.now(timezone.utc).isoformat()
     timed_out = False
@@ -86,7 +96,8 @@ def main():
         "requested_samples": args.samples, "log": log.name,
         "complete": proc.returncode == 0 and b"=== collection_finished ===" in log.read_bytes(),
         "interpretation": "Static UI is not an FPS benchmark. Latch observations are not unique panel refreshes. "
-                          "A running locationd is not evidence of a GPS fix. Missing commands mean unknown state."
+                          "A running locationd or an announced LOC service is not evidence of a GPS fix. "
+                          "Missing commands or unknown sysctls mean unknown state."
     }, indent=2) + "\n")
     print(log)
     print(metadata)
