@@ -1,0 +1,92 @@
+fb: keep vsync deadlines independent of copy time and show every CPU fallback
+
+Rearming with setTimeoutUS at the end of the callback adds the time spent
+copying, polling and publishing stats to every display-link interval. Arm an
+absolute deadline measured from callback entry, skipping elapsed periods when
+work overruns. Preserve the phase-alignment delay when it is enabled.
+
+After direct scanout, a successful single-layer CPU copy still needs the pipe
+returned to fPixels. The previous predicate only did this after alpha blending,
+so unblended fallbacks and the first empty clear could leave the old IOSurface
+on screen. Switch back after an actual copy or clear; keep the old front state
+when the pipe refuses the transition.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1190,6 +1190,21 @@ copy:
+ 	return 0;
+ }
+ 
++static void
++sweet_fb_rearm_vsync(IOTimerEventSource *sender, uint64_t began, uint32_t delayUS, uint32_t periodUS)
++{
++	uint64_t delay, period;
++	nanoseconds_to_absolutetime((uint64_t)delayUS * NSEC_PER_USEC, &delay);
++	nanoseconds_to_absolutetime((uint64_t)periodUS * NSEC_PER_USEC, &period);
++	uint64_t deadline = began + delay;
++	const uint64_t now = mach_absolute_time();
++	if (deadline <= now && period != 0) {
++		/* Skip missed ticks instead of queueing a burst after a slow copy. */
++		deadline += ((now - deadline) / period + 1) * period;
++	}
++	sender->wakeAtTime(deadline);
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -1261,7 +1276,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			fb->fBlackDone = true;
+ 			fb->blackout();
+ 		}
+-		sender->setTimeoutUS(nextUS);
++		sweet_fb_rearm_vsync(sender, now, nextUS, fb->fVsyncUS);
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0 && fb->gpuGateOpen(mach_absolute_time()) == 1;
+@@ -1305,7 +1320,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	sweet_hold_release(taken);      /* copied: CA may render into them again */
+ 	fb->statsTick(now);
+ 	fb->hudTick(now);
+-	sender->setTimeoutUS(nextUS);
++	sweet_fb_rearm_vsync(sender, now, nextUS, fb->fVsyncUS);
+ }
+ 
+ /*
+@@ -3968,7 +3983,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		fBarsMask |= (uint8_t)(1u << fDrawIdx);      /* its scaling bars are black too */
+ 	}
+ 
+-	bool baseDrawn = false, composited = false;
++	bool baseDrawn = false, copied = !any;
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -4034,7 +4049,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 			bool full;
+ 			bool blend = fScanout && baseDrawn && s->pixelFormat == SWEET_FB_FORMAT_BGRA;
+ 			if (presentScaled(s, src, sx, sy, dx, dy, w, h, blend, full)) {
+-				composited |= blend;
++				copied = true;
+ 				baseDrawn |= full;
+ 			}
+ 			s->release();
+@@ -4077,6 +4092,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
++			copied = true;
+ 		}
+ 		s->release();
+ 	}
+@@ -4085,8 +4101,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	if (fFlip) {
+ 		scanTo(back);
+-	} else if (composited && fScanoutOn && sweet_scanout_panel() == 0) {
+-		/* The scaled layers are in fPixels, not in the last direct IOSurface. */
++	} else if (copied && fScanoutOn && sweet_scanout_panel() == 0) {
++		/* Every CPU fallback, including a single layer or a clear, lives in fPixels. */
+ 		fZcFront = false;
+ 		fLastFlush = sweet_scanout_flush_bits();
+ 		fLatchSeenAbs = 0;

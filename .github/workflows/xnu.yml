@@ -69,6 +69,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check framebuffer patches and host regressions
+        run: |
+          python3 tools/raphael/check-patch-series.py
+          python3 tools/raphael/test-fb-deadlines.py
+
       - name: Fetch build script
         run: |
           git init -q dxb

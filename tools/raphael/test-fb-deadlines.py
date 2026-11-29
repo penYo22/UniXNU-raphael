@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Exercise the replayed framebuffer's timer and CPU fallback control flow.
+
+This is a host regression test with IOKit/rendering stubs, not a kernel build or
+hardware test. --through 297 runs the fallback cases against the old source.
+"""
+import argparse
+from contextlib import redirect_stdout
+import io
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+
+
+HARNESS = r'''
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <strings.h>
+static uint64_t clock_now;
+constexpr uint64_t NSEC_PER_USEC = 1000;
+static uint64_t mach_absolute_time() { return clock_now; }
+[[maybe_unused]] static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
+struct IOTimerEventSource {
+    uint64_t deadline = 0;
+    void wakeAtTime(uint64_t t) { deadline = t; }
+};
+static void check(bool ok, const char *message) {
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", message); std::exit(1); }
+}
+struct Memory { uint64_t getLength() { return 16; } };
+struct SweetSurface {
+    uint32_t width = 2, height = 2, pixelFormat = 0x42475241;
+    uint32_t bytesPerRow = 8, bytesPerElement = 4, elementWidth = 1, elementHeight = 1;
+    uint32_t offset = 0, wrapDelta = 0, poolPages = 0, gpuBlits = 0, gpuBlitsSeen = 0;
+    bool pooled = false;
+    Memory backing;
+    Memory *memory = &backing;
+    uint32_t pixels[4] = {1, 2, 3, 4};
+    uintptr_t kernelAddress() { return reinterpret_cast<uintptr_t>(pixels); }
+    void release() {}
+};
+static SweetSurface surfaces[2];
+static SweetSurface *sweet_surface_copy(uint32_t id) {
+    return id >= 1 && id <= 2 ? &surfaces[id - 1] : nullptr;
+}
+#define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
+static bool sweet_lowpool_cacheable() { return false; }
+static void sweet_dma_sync_va(const void *, size_t) {}
+static unsigned panel_calls;
+static int panel_error;
+static int sweet_scanout_panel() { ++panel_calls; return panel_error; }
+static uint32_t sweet_scanout_flush_bits() { return 0x20001; }
+static void IOLog(const char *, ...) {}
+static unsigned sweet_fb_swaps_logged = 16;
+static int sweet_fb_hud;
+constexpr uint32_t SWEET_FB_LAYERS = 4, SWEET_FB_FORMAT_BGRA = 0x42475241;
+constexpr uint64_t PAGE_SIZE = 4096;
+static uint32_t get32(const uint8_t *p, size_t n) {
+    uint32_t v; std::memcpy(&v, p + n, 4); return v;
+}
+static void put32(uint8_t *p, size_t n, uint32_t v) { std::memcpy(p + n, &v, 4); }
+class AppleCLCD {
+public:
+    uint32_t fCurSwapID = 0, fFront = 0, fDrawIdx = 0, fBarsMask = 0;
+    uint32_t fHwStride = 8, fLogicalH = 2, fRowBytes = 8, fHeight = 2, fWidth = 2;
+    uint32_t fLastFlush = 0, fSwapScanID = 0;
+    int fScale = 2, fOffX = 0, fOffY = 0;
+    bool fZc = true, fEmptyBlackArmed = true, fFlip = false, fHw = false;
+    bool fScanout = true, fScanoutOn = true, fZcFront = true, fHudReady = false;
+    bool scaled_ok = true, scanned = false;
+    uint32_t storage[4] = {9, 9, 9, 9};
+    uintptr_t fPixels = reinterpret_cast<uintptr_t>(storage), fDraw = 0, fBufVA[3] = {};
+    SweetSurface *fSurface = nullptr;
+    uint64_t fLatchSeenAbs = 7, fCopyFrames = 0, fZcFrames = 0;
+    uint64_t fHudDrawAbs = 0, fHudCopyMaxAbs = 0;
+    struct Stats {
+        uint64_t emptySwaps = 0, emptyKept = 0, latchWaitAbs = 0, cleanAbs = 0;
+        uint64_t cleans = 0, copy = 0, copyAbs = 0, copyMaxAbs = 0;
+    } fSt;
+    void quietConsole() {}
+    bool zcPresent(const uint8_t *, uint32_t) { return scanned; }
+    void waitLatch() {}
+    void presentCanvas(SweetSurface *, uintptr_t, int, int, int, int, int, int) {}
+    bool presentScaled(SweetSurface *, uintptr_t, int, int, int, int, int, int,
+                       bool, bool &full) { full = scaled_ok; return scaled_ok; }
+    bool hudUsable() { return false; }
+    void hudBlit(uintptr_t, uint32_t) {}
+    void scanTo(uint32_t) {}
+    void zcStats(const char *) {}
+    void present(const uint8_t *rec);
+};
+// IMPLEMENTATION
+static void fallback_tests() {
+    uint8_t rec[0x200] = {};
+    put32(rec, 0x50, 23);
+    put32(rec, 0x54, 1);
+    put32(rec, 0x104, 1);
+    put32(rec, 0xcc, 2); put32(rec, 0xd0, 2);
+    {
+        AppleCLCD fb; panel_calls = 0; panel_error = 0;
+        fb.present(rec);
+        check(panel_calls == 1 && !fb.fZcFront && fb.fSwapScanID == 23,
+              "single unblended scaled fallback must switch to the copied buffer");
+    }
+    {
+        AppleCLCD fb; panel_calls = 0; panel_error = 16;
+        fb.present(rec);
+        check(panel_calls == 1 && fb.fZcFront && fb.fSwapScanID == 0 && fb.fLatchSeenAbs == 7,
+              "refused pipe transition must retain the old front state");
+        panel_error = 0;
+    }
+    {
+        AppleCLCD fb; panel_calls = 0; fb.scaled_ok = false;
+        fb.present(rec);
+        check(panel_calls == 0 && fb.fZcFront,
+              "invalid layer must not expose an unchanged CPU buffer");
+    }
+    {
+        AppleCLCD fb; panel_calls = 0; fb.scanned = true;
+        fb.present(rec);
+        check(panel_calls == 0 && fb.fZcFront && !fb.fEmptyBlackArmed,
+              "successful direct scanout must remain active");
+    }
+    {
+        AppleCLCD fb; panel_calls = 0; fb.fScale = 0;
+        fb.present(rec);
+        check(panel_calls == 1 && !fb.fZcFront && fb.storage[0] == 1,
+              "raw CPU fallback must also switch to the copied buffer");
+    }
+    {
+        put32(rec, 0x58, 2); put32(rec, 0x104, 3);
+        AppleCLCD fb; panel_calls = 0;
+        fb.present(rec);
+        check(panel_calls == 1 && !fb.fZcFront,
+              "multiple scaled layers must still return to the CPU canvas");
+    }
+    {
+        std::memset(rec, 0, sizeof(rec));
+        AppleCLCD fb; panel_calls = 0;
+        fb.present(rec);
+        check(panel_calls == 1 && !fb.fZcFront && fb.storage[0] == 0,
+              "first empty clear must become visible");
+        panel_calls = 0; fb.fZcFront = true;
+        fb.present(rec);
+        check(panel_calls == 0 && fb.fZcFront && fb.fSt.emptyKept == 1,
+              "subsequent empty swaps must retain the current frame");
+    }
+    std::puts("PASS: seven CPU fallback scenarios and empty-swap retention");
+}
+// TIMER_TESTS
+int main() {
+    fallback_tests();
+    // RUN_TIMER
+}
+'''
+
+TIMER_TESTS = r'''
+static void timer_tests() {
+    const uint64_t began = 1000000000;
+    IOTimerEventSource timer;
+    clock_now = began + 4000000;
+    sweet_fb_rearm_vsync(&timer, began, 16667, 16667);
+    check(timer.deadline == began + 16667000, "copy time must not extend a refresh interval");
+    clock_now = began + 16667000;
+    sweet_fb_rearm_vsync(&timer, began, 16667, 16667);
+    check(timer.deadline == began + 33334000, "exactly overdue tick must be skipped");
+    clock_now = began + 51000000;
+    sweet_fb_rearm_vsync(&timer, began, 16667, 16667);
+    check(timer.deadline == began + 66668000, "long overrun must skip all elapsed ticks");
+    clock_now = began + 1000000;
+    sweet_fb_rearm_vsync(&timer, began, 2500, 16667);
+    check(timer.deadline == began + 2500000, "phase-aligned delay must be preserved");
+    clock_now = began + 10000000;
+    sweet_fb_rearm_vsync(&timer, began, 2500, 16667);
+    check(timer.deadline == began + 19167000, "aligned overrun must retain its phase");
+    uint64_t tick = began;
+    for (unsigned i = 0; i < 120; ++i) {
+        clock_now = tick + 4000000;
+        sweet_fb_rearm_vsync(&timer, tick, 16667, 16667);
+        tick = timer.deadline;
+    }
+    check(tick - began == 120ull * 16667000, "repeated copies must not accumulate render-time drift");
+    std::puts("PASS: refresh deadlines, overruns, alignment and 120-frame pacing");
+}
+'''
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--through", type=int)
+    args = ap.parse_args()
+    repo = Path(__file__).resolve().parents[2]
+    checker = runpy.run_path(str(repo / "tools/raphael/check-patch-series.py"))
+    with tempfile.TemporaryDirectory(prefix="raphael-fb-regression-") as tmp:
+        tmp = Path(tmp)
+        subprocess.run(["git", "init", "--quiet", str(tmp)], check=True)
+        replay_args = argparse.Namespace(patch_dir=repo / "xnu/patches-11215",
+                                         through=args.through, check_hunks_only=False)
+        with redirect_stdout(io.StringIO()):
+            status = checker["replay"](replay_args, {"iokit/Kernel/arm/SweetFramebuffer.cpp"}, tmp)
+        if status:
+            return status
+        source = (tmp / "iokit/Kernel/arm/SweetFramebuffer.cpp").read_text()
+        present = source.split("void\nAppleCLCD::present(const uint8_t *rec)\n", 1)[1]
+        present = "void\nAppleCLCD::present(const uint8_t *rec)\n" + present.split(
+            "\nbool\nIOMobileFramebufferUserClient::initWithTask", 1)[0]
+        helper = ""
+        has_timer = "static void\nsweet_fb_rearm_vsync(" in source
+        if has_timer:
+            helper = "static void\nsweet_fb_rearm_vsync(" + source.split(
+                "static void\nsweet_fb_rearm_vsync(", 1)[1].split(
+                    "\nvoid\nAppleCLCD::vsyncFired", 1)[0]
+            if source.count("sweet_fb_rearm_vsync(sender, now, nextUS, fb->fVsyncUS);") != 2:
+                raise AssertionError("both vsync callback exits must use the deadline helper")
+        harness = HARNESS.replace("// IMPLEMENTATION", helper + present)
+        harness = harness.replace("// TIMER_TESTS", TIMER_TESTS if has_timer else "")
+        harness = harness.replace("// RUN_TIMER", "timer_tests();" if has_timer else "")
+        cpp = tmp / "test.cpp"
+        cpp.write_text(harness)
+        binary = tmp / "test-fb"
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra",
+                        str(cpp), "-o", str(binary)], check=True)
+        return subprocess.run([str(binary)]).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
