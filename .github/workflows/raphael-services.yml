@@ -31,7 +31,7 @@ jobs:
           mkdir -p out
           sh tools/raphael/network-order/build.sh out/raphael-network-order
           file out/raphael-network-order
-          lipo -verify_arch arm64 out/raphael-network-order
+          lipo out/raphael-network-order -verify_arch arm64
           codesign --verify --verbose out/raphael-network-order
           otool -L out/raphael-network-order
           cp tools/raphael/network-order/README.md out/
