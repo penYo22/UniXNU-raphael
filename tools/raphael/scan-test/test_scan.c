@@ -67,7 +67,9 @@ bool hakios_sta_heard(unsigned index, struct hakios_sta_bss *b) {
 bool hakios_sta_powered(void) { return present; }
 void hakios_sta_state(struct hakios_sta_state *s) { memset(s, 0, sizeof(*s)); }
 unsigned hakios_sta_channels(struct hakios_sta_channel *c, unsigned n) { return 0; }
-int hakios_sta_ask_join(const struct hakios_sta_join *j) { return EOPNOTSUPP; }
+static struct hakios_sta_join submitted_join;
+static unsigned joins;
+int hakios_sta_ask_join(const struct hakios_sta_join *j) { joins++; submitted_join = *j; return 0; }
 int hakios_sta_ask_leave(void) { return EOPNOTSUPP; }
 int hakios_sta_ask_power(bool on) { return EOPNOTSUPP; }
 
@@ -128,6 +130,56 @@ static void test_result(unsigned length, uint16_t room)
 	assert(hakios_apple80211_ioctl(SIOCGA80211, &req) == EIO); /* enumeration exhausted */
 }
 
+static void test_join(unsigned length)
+{
+	unsigned char data[900] = {0};
+	struct apple80211req r = {.req_data = (uintptr_t)data, .req_type = 20, .req_len = length};
+	const unsigned off = length == 900 ? 4 : 0;
+	const unsigned start = joins;
+	const unsigned char bssid[] = {2, 0, 0, 0, 0, 1};
+	if (off) {
+		put32(data + 8, 1);
+		put32(data + 12, 8);
+	} else {
+		put16(data + 6, 1);
+		put16(data + 8, 8);
+	}
+	put32(data + 12 + off, 4);
+	memcpy(data + 16 + off, "test", 4);
+	memcpy(data + 48 + off, bssid, 6);
+	put32(data + 56 + off, 1);
+	put32(data + 60 + off, 8);
+	put32(data + 64 + off, 10);
+	memset(data + 72 + off, 'X', 8);
+	assert(hakios_apple80211_ioctl(SIOCSA80211, &r) == 0 && joins == start + 1);
+	assert(copied_in == 136 + off && auth_lower == 1 && auth_upper == 8);
+	assert(submitted_join.ssid_length == 4 && !memcmp(submitted_join.ssid, "test", 4));
+	assert(!memcmp(submitted_join.bssid, bssid, 6));
+	assert(submitted_join.security == HAKIOS_STA_WPA2_PSK && submitted_join.passphrase_length == 8);
+	assert(!memcmp(submitted_join.passphrase, data + 72 + off, 8));
+	put32(data + 60 + off, 32);
+	put32(data + 64 + off, 6);
+	memset(data + 72 + off, 0x5a, 32);
+	assert(hakios_apple80211_ioctl(SIOCSA80211, &r) == 0 && joins == start + 2);
+	assert(submitted_join.security == HAKIOS_STA_WPA2_PSK && !submitted_join.passphrase_length);
+	assert(!memcmp(submitted_join.pmk, data + 72 + off, 32));
+	if (off) {
+		put32(data + 12, 0x1000);
+		assert(hakios_apple80211_ioctl(SIOCSA80211, &r) == EINVAL && joins == start + 2);
+		put32(data + 64 + off, 10);
+		assert(hakios_apple80211_ioctl(SIOCSA80211, &r) == 0 && submitted_join.security == HAKIOS_STA_WPA3_SAE);
+		put32(data + 60 + off, 0);
+		assert(hakios_apple80211_ioctl(SIOCSA80211, &r) == EINVAL && joins == start + 3);
+		put32(data + 12, 1);
+		put32(data + 64 + off, 0);
+		assert(hakios_apple80211_ioctl(SIOCSA80211, &r) == 0 && submitted_join.security == HAKIOS_STA_OPEN);
+		put32(data + 12 + off, 33);
+		assert(hakios_apple80211_ioctl(SIOCSA80211, &r) == EINVAL && joins == start + 4);
+		r.req_len = 899;
+		assert(hakios_apple80211_ioctl(SIOCSA80211, &r) == EINVAL && joins == start + 4);
+	}
+}
+
 int main(void)
 {
 	test_request(5456);
@@ -137,6 +189,9 @@ int main(void)
 	test_result(2264, 2048);
 	ap.elements_length = 1024;
 	test_result(2264, 1024);
+	test_join(592);
+	test_join(900);
+	puts("PASS: association layout, authentication type and key bounds for both versions");
 	puts("PASS: scan submission, completion, result enumeration and caller-owned tail");
 	return 0;
 }
