@@ -1,0 +1,79 @@
+fb: keep the free-running refresh cadence when callbacks arrive late
+
+Rearming from callback entry avoids adding the work done inside the callback,
+but work-loop dispatch lateness still accumulates. Carry forward the last
+scheduled boundary instead. A valid panel phase observation still overrides
+the free-running deadline, and a stall still drops elapsed ticks.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -667,6 +667,7 @@
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	uint32_t      fVsyncUS;       /* vsync period */
++	uint64_t      fNextVsyncAbs;  /* deadline armed by the previous callback */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	bool          fEmptyBlackArmed;       /* 0233: the next layerless swap may blank (boot, and once after each power on) */
+@@ -1080,6 +1081,7 @@
+ 		fVsyncUS = 1000000u / hz;
+ 		fFlushTicks = 1;
+ 	}
++	fNextVsyncAbs = 0;
+ 	fVsync->setTimeoutUS(fVsyncUS);
+ 	if (fEarly) {
+ 		fSwapTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::swapFired);
+@@ -1193,13 +1195,19 @@
+ static void
+-sweet_fb_rearm_vsync(IOTimerEventSource *sender, uint64_t began, uint32_t delayUS, uint32_t periodUS)
++sweet_fb_rearm_vsync(IOTimerEventSource *sender, uint64_t &scheduled, uint64_t began,
++    uint32_t delayUS, uint32_t periodUS, bool panelAligned)
+ {
+-	uint64_t delay, period;
+-	nanoseconds_to_absolutetime((uint64_t)delayUS * NSEC_PER_USEC, &delay);
++	uint64_t period;
+ 	nanoseconds_to_absolutetime((uint64_t)periodUS * NSEC_PER_USEC, &period);
+-	uint64_t deadline = began + delay;
++	uint64_t deadline = (scheduled == 0 ? began : scheduled) + period;
++	if (panelAligned) {
++		uint64_t delay;
++		nanoseconds_to_absolutetime((uint64_t)delayUS * NSEC_PER_USEC, &delay);
++		deadline = began + delay;
++	}
+ 	const uint64_t now = mach_absolute_time();
+ 	if (deadline <= now && period != 0) {
+ 		/* Skip missed ticks instead of queueing a burst after a slow copy. */
+ 		deadline += ((now - deadline) / period + 1) * period;
+ 	}
++	scheduled = deadline;
+ 	sender->wakeAtTime(deadline);
+@@ -1220,5 +1228,6 @@
+ 	uint64_t stamp = now;
+ 	uint32_t nextUS = fb->fVsyncUS;
++	bool panelAligned = false;
+ 	if (fb->fVsyncAlign) {
+ 		uint64_t ph = __atomic_load_n(&fb->fPhaseAbs, __ATOMIC_ACQUIRE);
+ 		if (fb->fPeriodAbs == 0) {
+@@ -1228,6 +1237,7 @@
+ 		uint64_t second;
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+ 		if (ph != 0 && per != 0 && now > ph && now - ph < 2 * second) {
++			panelAligned = true;
+ 			uint64_t since = (now - ph) % per;
+ 			stamp = now - since;
+ 			uint64_t left = per - since;
+@@ -1276,6 +1286,6 @@
+ 			fb->fBlackDone = true;
+ 			fb->blackout();
+ 		}
+-		sweet_fb_rearm_vsync(sender, now, nextUS, fb->fVsyncUS);
++		sweet_fb_rearm_vsync(sender, fb->fNextVsyncAbs, now, nextUS, fb->fVsyncUS, panelAligned);
+ 		return;
+ 	}
+@@ -1320,5 +1330,5 @@
+ 	sweet_hold_release(taken);      /* copied: CA may render into them again */
+ 	fb->statsTick(now);
+ 	fb->hudTick(now);
+-	sweet_fb_rearm_vsync(sender, now, nextUS, fb->fVsyncUS);
++	sweet_fb_rearm_vsync(sender, fb->fNextVsyncAbs, now, nextUS, fb->fVsyncUS, panelAligned);
+ }

@@ -162,29 +162,38 @@ TIMER_TESTS = r'''
 static void timer_tests() {
     const uint64_t began = 1000000000;
     IOTimerEventSource timer;
+    uint64_t scheduled = 0;
     clock_now = began + 4000000;
-    sweet_fb_rearm_vsync(&timer, began, 16667, 16667);
+    rearm(&timer, scheduled, began, 16667, 16667, false);
     check(timer.deadline == began + 16667000, "copy time must not extend a refresh interval");
-    clock_now = began + 16667000;
-    sweet_fb_rearm_vsync(&timer, began, 16667, 16667);
-    check(timer.deadline == began + 33334000, "exactly overdue tick must be skipped");
+    clock_now = began + 33334000;
+    rearm(&timer, scheduled, began + 16667000, 16667, 16667, false);
+    check(timer.deadline == began + 50001000, "exactly overdue tick must be skipped");
+    scheduled = 0;
     clock_now = began + 51000000;
-    sweet_fb_rearm_vsync(&timer, began, 16667, 16667);
+    rearm(&timer, scheduled, began, 16667, 16667, false);
     check(timer.deadline == began + 66668000, "long overrun must skip all elapsed ticks");
     clock_now = began + 1000000;
-    sweet_fb_rearm_vsync(&timer, began, 2500, 16667);
+    rearm(&timer, scheduled, began, 2500, 16667, true);
     check(timer.deadline == began + 2500000, "phase-aligned delay must be preserved");
     clock_now = began + 10000000;
-    sweet_fb_rearm_vsync(&timer, began, 2500, 16667);
+    rearm(&timer, scheduled, began, 2500, 16667, true);
     check(timer.deadline == began + 19167000, "aligned overrun must retain its phase");
+    const uint64_t aligned_deadline = scheduled;
+    scheduled = 0;
     uint64_t tick = began;
     for (unsigned i = 0; i < 120; ++i) {
-        clock_now = tick + 4000000;
-        sweet_fb_rearm_vsync(&timer, tick, 16667, 16667);
+        const uint64_t callback = i == 0 ? tick : tick + 700000;
+        clock_now = callback + 4000000;
+        rearm(&timer, scheduled, callback, 16667, 16667, false);
         tick = timer.deadline;
     }
-    check(tick - began == 120ull * 16667000, "repeated copies must not accumulate render-time drift");
-    std::puts("PASS: refresh deadlines, overruns, alignment and 120-frame pacing");
+    check(tick - began == 120ull * 16667000, "120 late callbacks must not accumulate dispatch drift");
+    scheduled = aligned_deadline;
+    clock_now = began + 21000000;
+    rearm(&timer, scheduled, began + 20000000, 16667, 16667, false);
+    check(timer.deadline == began + 35834000, "loss of panel phase must preserve the scheduled cadence");
+    std::puts("PASS: refresh phase, overruns, alignment, phase loss and repeated dispatch lag");
 }
 '''
 
@@ -214,8 +223,19 @@ def main():
             helper = "static void\nsweet_fb_rearm_vsync(" + source.split(
                 "static void\nsweet_fb_rearm_vsync(", 1)[1].split(
                     "\nvoid\nAppleCLCD::vsyncFired", 1)[0]
-            if source.count("sweet_fb_rearm_vsync(sender, now, nextUS, fb->fVsyncUS);") != 2:
+            anchored = "uint64_t &scheduled" in helper
+            call = ("sweet_fb_rearm_vsync(sender, fb->fNextVsyncAbs, now, nextUS, fb->fVsyncUS, panelAligned);"
+                    if anchored else "sweet_fb_rearm_vsync(sender, now, nextUS, fb->fVsyncUS);")
+            if source.count(call) != 2:
                 raise AssertionError("both vsync callback exits must use the deadline helper")
+            invocation = (
+                "sweet_fb_rearm_vsync(timer, scheduled, began, delay, period, aligned);"
+                if anchored else
+                "sweet_fb_rearm_vsync(timer, began, aligned ? delay : period, period); scheduled = timer->deadline;"
+            )
+            helper += ("\nstatic void rearm(IOTimerEventSource *timer, uint64_t &scheduled, "
+                       "uint64_t began, uint32_t delay, uint32_t period, bool aligned) {\n    "
+                       + invocation + "\n}\n")
         harness = HARNESS.replace("// IMPLEMENTATION", helper + present)
         harness = harness.replace("// TIMER_TESTS", TIMER_TESTS if has_timer else "")
         harness = harness.replace("// RUN_TIMER", "timer_tests();" if has_timer else "")
