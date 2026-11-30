@@ -5,9 +5,10 @@
  *
  * backboardd (/usr/libexec/backboardd): the Metal gate of bgl-launch (metal_mode()), then BGMTL_BB=1, which makes the
  * inject register Chlorophyll as the system compositor's Metal device. All of these must hold:
- *   /private/var/tmp/bgmtl-bb.arm exists, /private/var/tmp/bgmtl-bb.off does not, the inject and its two libraries
- *   are readable, and the previous Metal launch of THIS boot (kern.bootsessionuuid) became healthy: bgmtl-bb.state
- *   "alive=0 boot=<this boot>" means it did not, and then bgmtl-bb.off is written and backboardd stays stock.
+ *   /private/var/tmp/bgmtl-bb.arm exists, no manual bgmtl-bb.off is present, and the inject and its two libraries
+ *   are readable. An automatic off from an earlier verified boot expires; an unknown off always stays off.
+ *   The previous Metal launch of THIS boot (kern.bootsessionuuid) must have become healthy: bgmtl-bb.state
+ *   "alive=0 boot=<this boot>" writes a boot-scoped auto-off and backboardd stays stock.
  *   Otherwise "alive=0 boot=<uuid>" is written here; the inject writes alive=1 10 s after its first completed command
  *   buffer with no failure. The GPU must be up (kern.sweet_gpu state=on); with sweetgpu=8 in the boot-args this waits up
  *   to 20 s for it (at boot backboardd starts while the driver is still bringing the GPU up), otherwise it starts stock.
@@ -35,6 +36,7 @@ struct ProgramVars {
 #define SYS_write   4
 #define SYS_open    5
 #define SYS_close   6
+#define SYS_unlink  10
 #define SYS_getpid  20
 #define SYS_select  93
 #define SYS_sysctl  202
@@ -58,7 +60,8 @@ sc6(long n, long a, long b, long c, long d, long e, long f)
 	long err;
 	__asm__ volatile ("svc #0x80\n\tcset %1, cs" : "+r"(x0), "=r"(err) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16)
 	    : "memory", "cc");
-	return err ? -1 : x0;
+	/* Preserve errno so the off-file gate can distinguish ENOENT from unreadable. */
+	return err ? -x0 : x0;
 }
 #define sc3(n, a, b, c) sc6(n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
 
@@ -144,14 +147,54 @@ readline(const char *path, char *buf, long n)
 	return 1;
 }
 
-static void
+/* Read a complete, bounded marker, not just an apparent first line.
+ * 0: ENOENT; 1: one optional LF/CRLF-terminated line; -1: unreadable/malformed.
+ * Embedded NULs, extra lines and oversized data must never expire a kill switch. */
+static int
+read_marker(const char *path, char *buf, long n)
+{
+	long fd = sc3(SYS_open, path, O_RDONLY, 0);
+	if (fd < 0) {
+		return fd == -2 ? 0 : -1; /* Darwin ENOENT */
+	}
+	long used = 0, got;
+	while (used < n - 1) {
+		got = sc3(SYS_read, fd, buf + used, n - 1 - used);
+		if (got < 0) {
+			sc3(SYS_close, fd, 0, 0);
+			return -1;
+		}
+		if (got == 0) break;
+		used += got;
+	}
+	char extra;
+	got = sc3(SYS_read, fd, &extra, 1);
+	sc3(SYS_close, fd, 0, 0);
+	if (got != 0) return -1;
+	if (used > 0 && buf[used - 1] == '\n') {
+		used--;
+		if (used > 0 && buf[used - 1] == '\r') used--;
+	}
+	for (long i = 0; i < used; i++) {
+		if (buf[i] == 0 || buf[i] == '\n' || buf[i] == '\r') return -1;
+	}
+	buf[used] = 0;
+	return 1;
+}
+
+static int
 writefile(const char *path, const char *text, long flags)
 {
 	long fd = sc3(SYS_open, path, O_WRONLY | O_CREAT | flags, 0644);
-	if (fd >= 0) {
-		sc3(SYS_write, fd, text, slen(text));
-		sc3(SYS_close, fd, 0, 0);
+	if (fd < 0) return 0;
+	long left = slen(text);
+	while (left) {
+		long wrote = sc3(SYS_write, fd, text, left);
+		if (wrote <= 0 || wrote > left) break;
+		text += wrote;
+		left -= wrote;
 	}
+	return sc3(SYS_close, fd, 0, 0) == 0 && left == 0;
 }
 
 static long
@@ -220,16 +263,75 @@ gpu_on(char *st, long n)
 #define BB_OFF    "/private/var/tmp/bgmtl-bb.off"
 #define BB_STATE  "/private/var/tmp/bgmtl-bb.state"
 
-/* bgl-launch's metal_mode(): 1 = this backboardd launch goes on Chlorophyll; why says what decided */
+/* A missing or malformed boot identity must never clear a kill switch. */
+static int
+valid_boot_uuid(const char *s)
+{
+	for (long i = 0; i < 36; i++) {
+		char c = s[i];
+		if (i == 8 || i == 13 || i == 18 || i == 23) {
+			if (c != '-') {
+				return 0;
+			}
+		} else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+			return 0;
+		}
+	}
+	return s[36] == 0;
+}
+
+static int
+same_boot_uuid(const char *a, const char *b)
+{
+	for (long i = 0; i < 36; i++) {
+		char x = a[i], y = b[i];
+		if (x >= 'A' && x <= 'F') x += 'a' - 'A';
+		if (y >= 'A' && y <= 'F') y += 'a' - 'A';
+		if (x != y) return 0;
+	}
+	return 1;
+}
+
+/* Only our own automatic backoff may expire. Unknown/manual off files stay off.
+ * The legacy marker had no UUID, so its unchanged alive=0 state is also required. */
+static int
+clear_earlier_auto_off(const char *boot, const char *off)
+{
+	char state[160];
+	const char *failed;
+	if (!valid_boot_uuid(boot)) {
+		return 0;
+	}
+	if (has_prefix(off, "bgmtl-env auto-off boot=")) {
+		failed = off + slen("bgmtl-env auto-off boot=");
+	} else if (same(off, "the previous Metal launch of this boot never became healthy (bgmtl-env)") &&
+	    read_marker(BB_STATE, state, sizeof(state)) == 1 && has_prefix(state, "alive=0 boot=")) {
+		failed = state + slen("alive=0 boot=");
+	} else {
+		return 0;
+	}
+	if (!valid_boot_uuid(failed) || same_boot_uuid(failed, boot)) {
+		return 0;
+	}
+	return sc3(SYS_unlink, BB_OFF, 0, 0) == 0;
+}
+
+/* One Metal attempt per boot after an automatic failure; manual off stays off. */
 static int
 metal_mode(const char **why)
 {
-	char boot[64], st[160], line[160];
+	char boot[64] = {0}, st[160], line[160], off[160];
 	if (!exists(BB_ARM)) {
 		*why = "not armed";
 		return 0;
 	}
-	if (exists(BB_OFF)) {
+	boot_uuid(boot, sizeof(boot));
+	if (!valid_boot_uuid(boot)) {
+		*why = "boot session unknown";
+		return 0;
+	}
+	int off_status = read_marker(BB_OFF, off, sizeof(off));
+	if (off_status < 0 || (off_status == 1 && !clear_earlier_auto_off(boot, off))) {
 		*why = "bgmtl-bb.off present";
 		return 0;
 	}
@@ -259,21 +361,30 @@ metal_mode(const char **why)
 		}
 		g_waited_ms = waited;
 	}
-	if (!boot_uuid(boot, sizeof(boot))) {
-		boot[0] = '-';
-		boot[1] = 0;
+	int state_status = read_marker(BB_STATE, st, sizeof(st));
+	if (state_status < 0 || (state_status == 1 &&
+	    ((!has_prefix(st, "alive=0 boot=") && !has_prefix(st, "alive=1 boot=")) ||
+	    !valid_boot_uuid(st + 13)))) {
+		*why = "previous compositor state unreadable";
+		return 0;
 	}
-	/* "alive=0 boot=<uuid>": the previous Metal launch of this boot never became healthy */
-	if (readline(BB_STATE, st, sizeof(st)) && has_prefix(st, "alive=0 boot=") && boot[0] != '-' &&
-	    same(st + 13, boot)) {
-		writefile(BB_OFF, "the previous Metal launch of this boot never became healthy (bgmtl-env)\n", O_TRUNC);
-		*why = "previous Metal launch of this boot never became healthy: bgmtl-bb.off written";
+	/* A failed launch of this boot must still prevent a crash loop. */
+	if (state_status == 1 && has_prefix(st, "alive=0 boot=") && same_boot_uuid(st + 13, boot)) {
+		long k = append(line, 0, sizeof(line), "bgmtl-env auto-off boot=");
+		k = append(line, k, sizeof(line), boot);
+		append(line, k, sizeof(line), "\n");
+		*why = writefile(BB_OFF, line, O_TRUNC)
+		    ? "previous Metal launch of this boot never became healthy: bgmtl-bb.off written"
+		    : "previous Metal launch of this boot never became healthy: cannot write bgmtl-bb.off";
 		return 0;
 	}
 	long k = append(line, 0, sizeof(line), "alive=0 boot=");
 	k = append(line, k, sizeof(line), boot);
 	append(line, k, sizeof(line), "\n");
-	writefile(BB_STATE, line, O_TRUNC);
+	if (!writefile(BB_STATE, line, O_TRUNC)) {
+		*why = "cannot record compositor attempt";
+		return 0;
+	}
 	*why = "Metal";
 	return 1;
 }
