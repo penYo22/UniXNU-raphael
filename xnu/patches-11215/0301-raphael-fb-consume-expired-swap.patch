@@ -1,0 +1,40 @@
+fb: discard a timed-out pending swap on the vsync path
+
+gpuGateOpen() clears the fence on timeout. Leaving the record pending lets
+the next timer present it as ready. Consume both ready and expired records
+under fLock; only present a ready one. Use a vsync-owned scratch record so
+there is no allocation under the display lock on a ready frame.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -667,2 +667,3 @@
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++	uint8_t       fVsyncRec[SWEET_FB_SWAP_REC_SIZE];    /* used only by the vsync timer on the work loop */
+ 	bool          fDirty;
+@@ -1292,18 +1293,17 @@
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0 && fb->gpuGateOpen(mach_absolute_time()) == 1;
+ 	uint8_t *rec = NULL;
+ 	SweetSurface *taken[4] = {};
+-	if (flush) {
+-		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+-		if (rec != NULL) {
+-			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+-			fb->fDirty = false;
+-			memcpy(taken, fb->fPendHold, sizeof(taken));
+-			bzero(fb->fPendHold, sizeof(fb->fPendHold));
++	const int gate = fb->fDirty && (count % fb->fFlushTicks) == 0 ? fb->gpuGateOpen(mach_absolute_time()) : 0;
++	if (gate != 0) {
++		if (gate == 1) {
++			rec = fb->fVsyncRec;
++			memcpy(rec, fb->fPending, sizeof(fb->fVsyncRec));
+ 		}
++		fb->fDirty = false;
++		memcpy(taken, fb->fPendHold, sizeof(taken));
++		bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 	}
+ 	bool dirty = fb->fDirty;        /* still unshown: not yet worth lighting the panel */
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+-		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}

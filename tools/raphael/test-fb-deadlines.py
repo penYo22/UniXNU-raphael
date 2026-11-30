@@ -94,6 +94,7 @@ public:
     void present(const uint8_t *rec);
 };
 // IMPLEMENTATION
+// VSYNC_FIXTURE
 static void fallback_tests() {
     uint8_t rec[0x200] = {};
     put32(rec, 0x50, 23);
@@ -154,7 +155,52 @@ static void fallback_tests() {
 // TIMER_TESTS
 int main() {
     fallback_tests();
+    // RUN_VSYNC
     // RUN_TIMER
+}
+'''
+
+VSYNC_FIXTURE = r'''
+constexpr unsigned SWEET_FB_SWAP_REC_SIZE = 0x46c;
+struct Queue {
+    unsigned fFlushTicks = 2, fence = 0, releases = 0, displayed = 0, calls = 0;
+    bool fDirty = true;
+    int fLock = 0;
+    uint8_t fPending[SWEET_FB_SWAP_REC_SIZE] = {7}, fVsyncRec[SWEET_FB_SWAP_REC_SIZE] = {};
+    SweetSurface *fPendHold[4] = {&surfaces[0]};
+    int gpuGateOpen(uint64_t) {
+        ++calls;
+        if (fence == 2) { fence = 0; return 2; } // gpuGateOpen clears an expired fence
+        return fence == 0 ? 1 : 0;
+    }
+    void present(uint8_t *record) { displayed = record[0]; }
+};
+static void IOLockUnlock(int) {}
+[[maybe_unused]] static void *IOMallocData(size_t n) { return std::malloc(n); }
+[[maybe_unused]] static void IOFreeData(void *p, size_t) { std::free(p); }
+static void queue_tick(Queue *fb, unsigned count) {
+    // QUEUE_BLOCK
+    (void)dirty;
+    for (auto *surface : taken) if (surface) ++fb->releases;
+}
+static void queue_tests() {
+    Queue q;
+    q.fence = 1;
+    queue_tick(&q, 1);
+    check(q.calls == 0, "tick outside flush cadence must not consume a fence");
+    queue_tick(&q, 2);
+    check(q.fDirty && q.releases == 0 && q.displayed == 0, "keep a frame still drawing");
+    q.fence = 2;
+    queue_tick(&q, 4);
+    queue_tick(&q, 6);
+    check(!q.fDirty && !q.fPendHold[0] && q.releases == 1 && !q.displayed,
+          "an expired frame must not be presented after its fence clears");
+    q.fDirty = true; q.fPending[0] = 8; q.fPendHold[0] = &surfaces[1];
+    queue_tick(&q, 8);
+    queue_tick(&q, 10);
+    check(!q.fDirty && !q.fPendHold[0] && q.releases == 2 && q.displayed == 8,
+          "present the next ready frame without retaining or releasing it twice");
+    std::puts("PASS: vsync expires a swap once, never redisplays it, and presents its successor");
 }
 '''
 
@@ -237,6 +283,11 @@ def main():
                        "uint64_t began, uint32_t delay, uint32_t period, bool aligned) {\n    "
                        + invocation + "\n}\n")
         harness = HARNESS.replace("// IMPLEMENTATION", helper + present)
+        if args.through is None or args.through >= 299:
+            vsync = source.split("AppleCLCD::vsyncFired(OSObject *owner", 1)[1]
+            queue = vsync.split("\n\t\treturn;\n\t}\n", 1)[1].split("\n\tif (fb->fZc)", 1)[0]
+            harness = harness.replace("// VSYNC_FIXTURE", VSYNC_FIXTURE.replace("// QUEUE_BLOCK", queue))
+            harness = harness.replace("// RUN_VSYNC", "queue_tests();")
         harness = harness.replace("// TIMER_TESTS", TIMER_TESTS if has_timer else "")
         harness = harness.replace("// RUN_TIMER", "timer_tests();" if has_timer else "")
         cpp = tmp / "test.cpp"
