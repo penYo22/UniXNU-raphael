@@ -37,6 +37,14 @@ printf '\n=== graphics_markers ===\n'
 for p in /private/var/tmp/bgmtl.arm /private/var/tmp/bgmtl.off /private/var/tmp/bgmtl.sync /private/var/tmp/bgmtl-bb.off /private/var/tmp/bgmtl.defer; do
     if [ -e "$p" ]; then printf 'present %s\n' "$p"; else printf 'absent %s\n' "$p"; fi
 done
+printf '\n=== graphics_health_state ===\n'
+for p in /private/var/tmp/bgmtl-bb.state /private/var/tmp/bgmtl-bb.off; do
+    if [ -f "$p" ]; then
+        printf '%s: ' "$p"
+        head -c 512 "$p" 2>&1
+        printf '\n'
+    fi
+done
 printf '\n=== graphics_launches ===\n'
 tail -n 15 /private/var/tmp/bgmtl-env.log 2>&1
 printf '\n=== framebuffer_samples ===\n'
