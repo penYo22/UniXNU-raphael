@@ -134,6 +134,20 @@ python3 tools/raphael/gps-status.py \
   --known-hosts /path/to/known-hosts --out gps-status.json
 ```
 
+## Follow-up (2026-11-30)
+
+The 2026-11-30 Safari report still shows the same Foundation abort in
+`fileURLWithPath:isDirectory:` after the existing 6-second
+`containermanagerd` startup delay. The next kernel candidate raises that
+one-time delay to 15 seconds so the `usermanagerd` readiness race can be
+retested; this is not considered a fix until Safari survives a real device
+launch. No Safari container data is deleted or rewritten by this change.
+
+Weather still has no verified position. The modem's LOC announcement is not a
+position stream, and this kernel change does not add a QMI LOC client or an
+iOS `locationd` provider. A successful kernel build therefore cannot be
+reported as a GPS or Weather fix.
+
 The collector now captures gpsd launch state, possible transport nodes and the
 QRTR catalog. `loc_service_announced` only records a modem service announcement;
 it never sets `gnss_fix_verified` true. An overflow without LOC produces an

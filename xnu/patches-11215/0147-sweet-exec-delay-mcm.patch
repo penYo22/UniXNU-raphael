@@ -44,7 +44,7 @@ index 518033eda1b5493cf050024d62e480e87f4f78ae..c028ea8698548567764b4f0c18335445
 + * MCM retries for ~1 s (35 attempts between 775.80 and 776.71 in the archive), then serves with no personas:
 + * every client lookup ends in container error 52 (XPC_INTERRUPTED_REPLY; backboardd, lsd, mobileactivationd ...).
 + * Delay the FIRST exec of the processes named in boot-arg sweetexecdelay ("name:ms,name:ms", default
-+ * "containermanagerd:6000", "-" = off) so usermanagerd is up first. Runs in the exec'ing thread before the image
++ * "containermanagerd:15000", "-" = off) so usermanagerd is up first. Runs in the exec'ing thread before the image
 + * is activated; matched on the argv[0] leaf (containermanagerd_system is a different name).
 + */
 +void sweet_exec_delay(const char *leaf);
@@ -57,7 +57,7 @@ index 518033eda1b5493cf050024d62e480e87f4f78ae..c028ea8698548567764b4f0c18335445
 +	static uint32_t done_mask;
 +	if (!parsed) {
 +		if (!PE_parse_boot_argn("sweetexecdelay", spec, sizeof(spec))) {
-+			strlcpy(spec, "containermanagerd:6000", sizeof(spec));
++			strlcpy(spec, "containermanagerd:15000", sizeof(spec));
 +		}
 +		parsed = 1;
 +	}
