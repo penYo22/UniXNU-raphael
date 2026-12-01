@@ -41,6 +41,11 @@ struct hakios_qrtr_ops {
 	int (*lookup)(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance);
 	/* No callback comes after this has returned. */
 	void (*close)(struct hakios_qrtr_port *port);
+	/* Optional one-attempt operations for clients on the router delivery thread.
+	 * No receive pumping, allocation wait or retry sleeps; EAGAIN means retry later. */
+	int (*try_send)(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length);
+	/* Remove the local port immediately; remote DEL_CLIENT notification is best effort. */
+	void (*close_nowait)(struct hakios_qrtr_port *port);
 };
 
 /* The transport there is; NULL takes it away (handles made before keep the one they were made with). */

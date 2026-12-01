@@ -1,0 +1,42 @@
+name: Raphael compositor
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/raphael-pac-loc-build-20261201]
+    paths:
+      - '.github/workflows/raphael-compositor.yml'
+      - 'tools/raphael/bgmtl-env/**'
+      - 'tools/raphael/test-bgmtl-env.*'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CC: clang-18
+      LD64: ld64.lld-18
+      NM: llvm-nm-18
+      OBJDUMP: llvm-objdump-18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev
+      - name: Test the compositor gate
+        run: python3 tools/raphael/test-bgmtl-env.py --cflag=-fsanitize=address,undefined
+      - name: Build the display library
+        working-directory: tools/raphael/bgmtl-env
+        run: |
+          sh build.sh
+          sha256sum bgmtl-env.dylib > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raphael-compositor-${{ github.sha }}
+          path: |
+            tools/raphael/bgmtl-env/bgmtl-env.dylib
+            tools/raphael/bgmtl-env/SHA256SUMS
+          if-no-files-found: error

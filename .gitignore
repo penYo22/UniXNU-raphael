@@ -14,6 +14,8 @@ inputs/
 *.im4p
 *.img
 *.fd
+/tools/raphael/bgmtl-env/bgmtl-env.dylib
+/research/jb/ldid-host-*/
 
 # Python
 __pycache__/
