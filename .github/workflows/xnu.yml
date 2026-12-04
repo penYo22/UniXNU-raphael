@@ -73,6 +73,7 @@ jobs:
         run: |
           python3 tools/raphael/check-patch-series.py
           python3 tools/raphael/test-fb-deadlines.py
+          python3 tools/raphael/test-official-gpu.py --compiler clang++ --sanitize
           python3 tools/raphael/test-gps-status.py
           bash tools/raphael/test-pacemu.sh
           python3 tools/raphael/test-pac-fault.py

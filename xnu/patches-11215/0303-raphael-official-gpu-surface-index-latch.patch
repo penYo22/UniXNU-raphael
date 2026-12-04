@@ -1,0 +1,479 @@
+Raphael: backport pinned official UniXNU surface lookup and latch scheduling
+
+Sources: UniXNU/Adreno740 a8a41de8c65c903887083ad7e02ef2b69ab8cbde
+         UniXNU/GopFramebuffer 2bb3503f0d6206a14011abe5104448e82700f19d
+
+Keep the existing O(1) GEM handle ABI. Use the official index for retained
+surface identities with validated hits and the old linear fallback on misses
+or allocation failure. Erase entries before releasing surface references.
+Use the official coarse/fine latch scheduler on the existing MDP flush path;
+only fine observations teach the phase. sweetfb_officiallatch=0 rolls back
+to 500 us polling. Keep the A640/GMUv2/SMMU and expired GPU-swap protection.
+
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -36,6 +36,7 @@
+ #include <sys/proc.h>
+ 
+ #include "SweetAdrenoABI.h"
++#include "NativeAdrenoHandleIndex.h"
+ #include "SweetSurface.h"
+ 
+ extern "C" {
+@@ -112,12 +113,14 @@
+ 	task_t            fTask;
+ 	int32_t           fPid;
+ 	struct sweet_gem *fGems;
++	NativeAdrenoHandleIndex fSurfaceIndex; /* retained surface pointer -> BO slot, GPU lock held */
+ 	uint32_t          fNextGem;
+ 	uint64_t          fQueues;      /* bit n = submitqueue id n open (id 0 = default, always) */
+ 	uint32_t          fLastFence;   /* last submission of this client */
+ 	bool              fClosed;
+ 
+ 	struct sweet_gem *gem(uint32_t handle);
++	struct sweet_gem *surfaceGem(SweetSurface *surface);
+ 	IOReturn copyIn(uint64_t addr, void *dst, size_t len);
+ 	bool waitFence(uint32_t fence, uint64_t ns);
+ 	void releaseGem(struct sweet_gem *g);
+@@ -256,12 +259,16 @@
+ 	}
+ 	IOLockUnlock(gClientsLock);
+ 	fGems = (struct sweet_gem *)IOMallocZeroData(sizeof(struct sweet_gem) * GEM_MAX);
++	if (fGems != NULL) {
++		(void)fSurfaceIndex.allocate(); /* optional accelerator: allocation failure retains linear lookup */
++	}
+ 	return fGems != NULL;
+ }
+ 
+ void
+ SweetAdrenoUserClient::free()
+ {
++	fSurfaceIndex.release();
+ 	if (fGems != NULL) {
+ 		IOFreeData(fGems, sizeof(struct sweet_gem) * GEM_MAX);
+ 		fGems = NULL;
+@@ -306,6 +313,28 @@
+ 	return &fGems[handle - 1];
+ }
+ 
++/* Official handle index applied to the remaining linear IOSurface lookup, not the already O(1) GEM handle path. */
++struct sweet_gem *
++SweetAdrenoUserClient::surfaceGem(SweetSurface *surface)
++{
++	if (surface == NULL || fGems == NULL) {
++		return NULL;
++	}
++	const uint64_t key = (uint64_t)(uintptr_t)surface;
++	uint32_t i = fSurfaceIndex.find(key);
++	if (i < GEM_MAX && fGems[i].md != NULL && fGems[i].surface == surface) {
++		return &fGems[i];
++	}
++	fSurfaceIndex.erase(key);
++	for (i = 0; i < GEM_MAX; ++i) {
++		if (fGems[i].md != NULL && fGems[i].surface == surface) {
++			(void)fSurfaceIndex.insert(key, i);
++			return &fGems[i];
++		}
++	}
++	return NULL;
++}
++
+ /* Copy from the caller's address space. */
+ IOReturn
+ SweetAdrenoUserClient::copyIn(uint64_t addr, void *dst, size_t len)
+@@ -389,6 +418,9 @@
+ void
+ SweetAdrenoUserClient::releaseGem(struct sweet_gem *g)
+ {
++	if (g->surface != NULL) {
++		fSurfaceIndex.erase((uint64_t)(uintptr_t)g->surface);
++	}
+ 	bool done = true;
+ 
+ 	if (g->lastFence != 0 && !sweet_gpu_fence_done(g->lastFence)) {
+@@ -1061,15 +1093,12 @@
+ 		struct sweet_gem *bo = NULL;
+ 		bool fresh = false;
+ 		/* Idempotent: the same surface in the same connection is the same BO (one mapping per surface, not per frame). */
+-		for (uint32_t i = 0; i < GEM_MAX; i++) {
+-			if (fGems[i].md != NULL && fGems[i].surface == s) {
+-				bo = &fGems[i];
+-				r->handle = i + 1;
+-				r->iova = bo->iova;
+-				r->flags |= SWEET_GPU_SBO_EXISTING;
+-				ret = kIOReturnSuccess;
+-				break;
+-			}
++		bo = surfaceGem(s);
++		if (bo != NULL) {
++			r->handle = (uint32_t)(bo - fGems) + 1;
++			r->iova = bo->iova;
++			r->flags |= SWEET_GPU_SBO_EXISTING;
++			ret = kIOReturnSuccess;
+ 		}
+ 		for (uint32_t n = 0; bo == NULL && n < GEM_MAX; n++) {
+ 			uint32_t i = (fNextGem + n) % GEM_MAX;
+@@ -1092,6 +1121,7 @@
+ 					r->iova = g->iova;
+ 					bo = g;
+ 					fresh = true;
++					(void)fSurfaceIndex.insert((uint64_t)(uintptr_t)s, i);
+ 					s = NULL;
+ 				}
+ 				break;
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -38,6 +38,7 @@
+  * the first swap on (it still reaches the persistent log; panics draw).
+  */
+ #include "SweetSurface.h"
++#include "NativeLatchSchedule.h"
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_bootlog_stop(void);     /* osfmk/console/video_console.c: the -v boot log stops at the first frame */
+@@ -510,6 +511,9 @@
+ 	uint32_t      fSwapDepth;       /* sweetfb_swapdepth: 1 = SwapWait(N) waits until N latched, 2 (default) = until N-1 latched */
+ 	bool          fWatching;        /* a frame is queued: the swap timer polls for its latch every 500 us */
+ 	void          latchWatch(void);
++	bool          fOfficialLatch; /* sweetfb_officiallatch=0 preserves the old 500 us polling path */
++	bool          fLatchCoarseWake;
++	uint64_t      fOfficialLatchAnchor;
+ 	bool          fVsyncAlign;      /* sweetfb_vsyncalign: the vsync timer follows the latch times SwapWait observed */
+ 	uint64_t      fPhaseAbs;        /* a latch (vsync) as observed by SwapWait, abs time; 0 = none yet */
+ 	uint64_t      fPeriodAbs;       /* vsync period, abs units */
+@@ -711,6 +715,11 @@
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
++	uint32_t officialLatch = 1;
++	(void)PE_parse_boot_argn("sweetfb_officiallatch", &officialLatch, sizeof(officialLatch));
++	fOfficialLatch = officialLatch != 0;
++	fLatchCoarseWake = false;
++	fOfficialLatchAnchor = 0;
+ 	PE_Video video;
+ 
+ 	if (!IOService::start(provider)) {
+@@ -2453,15 +2462,41 @@
+ 	volatile uint32_t *flush = (volatile uint32_t *)(fMdp + SWEET_MDP_CTL0 + SWEET_MDP_CTL_FLUSH);
+ 	uint32_t lf = fLastFlush;
+ 	if (lf != 0 && (*flush & lf) != 0) {
++		const bool initial = !fWatching;
+ 		fWatching = true;
+-		fSwapTimer->setTimeoutUS(500);
++		if (fOfficialLatch && fVsyncAlign) {
++			uint64_t lead, poll, period;
++			nanoseconds_to_absolutetime(300 * NSEC_PER_USEC, &lead);
++			nanoseconds_to_absolutetime(150 * NSEC_PER_USEC, &poll);
++			nanoseconds_to_absolutetime((uint64_t)fVsyncUS * NSEC_PER_USEC, &period);
++			const native_latch::Config cfg = {true, true, period, lead, poll};
++			const native_latch::Plan plan = native_latch::planArm(cfg, fOfficialLatchAnchor, mach_absolute_time(), initial);
++			fLatchCoarseWake = plan.coarseWake;
++			if (plan.mode == native_latch::Mode::CoarseWakeAt || plan.mode == native_latch::Mode::FineWakeAt) {
++				fSwapTimer->wakeAtTime(plan.deadline);
++			} else {
++				fSwapTimer->setTimeoutUS(150);
++			}
++		} else {
++			fLatchCoarseWake = false;
++			fSwapTimer->setTimeoutUS(500);
++		}
+ 	} else if (fWatching) {
+ 		fWatching = false;
+ 		if (fVsyncAlign) {
+-			uint64_t half;
+-			nanoseconds_to_absolutetime(250 * NSEC_PER_USEC, &half);
+-			uint64_t now = mach_absolute_time();
+-			notePhase(now > half ? now - half : now);
++			const uint64_t now = mach_absolute_time();
++			if (fOfficialLatch) {
++				const native_latch::LatchOutcome outcome = native_latch::finishLatch(true, false, false, now, fOfficialLatchAnchor, fLatchCoarseWake);
++				if (outcome == native_latch::LatchOutcome::AnchorLocked) {
++					uint64_t half;
++					nanoseconds_to_absolutetime(75 * NSEC_PER_USEC, &half);
++					notePhase(now > half ? now - half : now);
++				}
++			} else {
++				uint64_t half;
++				nanoseconds_to_absolutetime(250 * NSEC_PER_USEC, &half);
++				notePhase(now > half ? now - half : now);
++			}
+ 		}
+ 	}
+ }
+--- /dev/null
++++ b/iokit/Kernel/arm/NativeAdrenoHandleIndex.h
+@@ -0,0 +1,94 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_HANDLE_INDEX_H
++#define NATIVE_ADRENO_HANDLE_INDEX_H
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <IOKit/IOLib.h>
++/* Handle -> slot of a table whose handles are never 0: open addressing with linear probing, deletion by backward shift (no tombstones), so
++ * a lookup is a few probes instead of a walk over every slot. i567: the submit path looked each IB's handle up three times by walking a
++ * 4096-entry table. */
++/* The cells grow with the keys (from 64, doubling at half load) with no limit but memory, so an index over a few objects costs a few cells:
++ * every process that uses the GPU has two of them. reserve() makes room before a key must go in; insert() never drops one after it. */
++class NativeAdrenoHandleIndex {
++    enum : size_t {FirstSize=64};
++    struct Cell {uint64_t key;uint32_t value;};
++    Cell *cells_=nullptr;
++    size_t size_=0,count_=0;
++    size_t home(uint64_t key) const {return (size_t)((key*UINT64_C(0x9e3779b97f4a7c15))>>40)&(size_-1);}
++    void place(uint64_t key,uint32_t value)
++    {
++        size_t i=home(key);
++        while(cells_[i].key && cells_[i].key!=key)i=(i+1)&(size_-1);
++        if(!cells_[i].key)++count_;
++        cells_[i]={key,value};
++    }
++    /* Twice the cells, every key placed again; false (nothing changed) without memory. */
++    bool grow()
++    {
++        if(size_>SIZE_MAX/(2*sizeof(Cell)))return false;
++        Cell *old=cells_;const size_t oldSize=size_;
++        Cell *made=IONewData(Cell,oldSize*2);
++        if(!made)return false;
++        memset(made,0,sizeof(Cell)*oldSize*2);
++        cells_=made;size_=oldSize*2;count_=0;
++        for(size_t i=0;i<oldSize;++i)if(old[i].key)place(old[i].key,old[i].value);
++        IODeleteData(old,Cell,oldSize);
++        return true;
++    }
++public:
++    bool allocate()
++    {
++        release();
++        cells_=IONewData(Cell,FirstSize);
++        if(!cells_)return false;
++        memset(cells_,0,sizeof(Cell)*FirstSize);size_=FirstSize;count_=0;
++        return true;
++    }
++    void release() {if(cells_)IODeleteData(cells_,Cell,size_);cells_=nullptr;size_=0;count_=0;}
++    /* UINT32_MAX: not present. */
++    uint32_t find(uint64_t key) const
++    {
++        if(!cells_ || !key)return UINT32_MAX;
++        for(size_t i=home(key),n=0;n<size_;i=(i+1)&(size_-1),++n) {
++            if(!cells_[i].key)return UINT32_MAX;
++            if(cells_[i].key==key)return cells_[i].value;
++        }
++        return UINT32_MAX;
++    }
++    /* Room for `keys` keys at most half the cells: false (nothing changed) without memory. */
++    bool reserve(size_t keys)
++    {
++        if(!cells_)return false;
++        while(keys*2>size_)if(!grow())return false;
++        return true;
++    }
++    /* After reserve(count+1); without it a key goes in while one free cell is left. */
++    bool insert(uint64_t key,uint32_t value)
++    {
++        if(!cells_ || !key)return false;
++        if((count_+1)*2>size_ && !grow() && count_+1>=size_)return false;
++        place(key,value);return true;
++    }
++    void erase(uint64_t key)
++    {
++        if(!cells_ || !key)return;
++        const size_t mask=size_-1;
++        size_t i=home(key);
++        for(size_t n=0;;i=(i+1)&mask,++n) {
++            if(n==size_ || !cells_[i].key)return;
++            if(cells_[i].key==key)break;
++        }
++        /* Pull back each later cell of the run whose home is not cyclically inside (i, j]. */
++        for(size_t j=i;;) {
++            j=(j+1)&mask;
++            if(!cells_[j].key)break;
++            const size_t k=home(cells_[j].key);
++            if(i<=j?(i<k && k<=j):(i<k || k<=j))continue;
++            cells_[i]=cells_[j];i=j;
++        }
++        cells_[i]={0,0};
++        --count_;
++    }
++};
++#endif
+--- /dev/null
++++ b/iokit/Kernel/arm/NativeLatchSchedule.h
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Wave 3 R3-1: Adaptive 2-stage PLL-aware latchTimer scheduling and self-healing anchor update.
++//   - Stage 1 (coarse sleep): on initial flip with a fresh PLL anchor (<= 16 frames old) when predicted
++//     next VBLANK is more than (lead + poll = 450 us) away, sleeps once to (next VBLANK - 300 us),
++//     strictly bounded to (pollAbs, vsyncInterval - leadAbs].
++//   - Stage 2 (fine 150 us poll): unknown/stale phase, within final 450 us, post-wake (initial == false),
++//     kill-switch off (gop-latch-2stage=0), or after an overshoot.
++//   - Self-healing finishLatch(): locks vsyncPllAnchor ONLY on Stage 2 fine polls (!latchCoarseWake).
++//     On coarse overshoot (latchCoarseWake && !pending && !late), resets vsyncPllAnchor = 0 so the very
++//     next frame re-acquires the exact VBLANK edge via Stage 2 fine polling in 1 frame.
++#pragma once
++#include <stdint.h>
++
++namespace native_latch {
++
++struct Config {
++    bool pllEnabled = false;
++    bool twoStageEnabled = false;
++    uint64_t vsyncInterval = 0;  // frame period in mach absolute units
++    uint64_t leadAbs = 0;        // 300 us in mach absolute units
++    uint64_t pollAbs = 0;        // 150 us in mach absolute units
++};
++
++enum class Mode : uint8_t {
++    LegacyTimeout500US,  // !pllEnabled: setTimeoutUS(500)
++    CoarseWakeAt,        // Stage 1: wakeAtTime(deadline)
++    FineWakeAt,          // Stage 2: wakeAtTime(deadline)
++    FineTimeout150US,    // Stage 2 fallback when pollAbs == 0 (startVsync not active): setTimeoutUS(150)
++};
++
++struct Plan {
++    Mode mode = Mode::LegacyTimeout500US;
++    uint64_t deadline = 0;
++    bool coarseWake = false;
++};
++
++inline Plan planArm(const Config &cfg, uint64_t vsyncPllAnchor, uint64_t now, bool initial)
++{
++    if (!cfg.pllEnabled)
++        return {Mode::LegacyTimeout500US, 0, false};
++
++    // Stage 1 (coarse sleep): ONLY on initial flip when PLL anchor is fresh (<= 16 frames old)
++    // and predicted next VBLANK is more than (lead + poll = 450 us) away.
++    if (initial && cfg.twoStageEnabled && cfg.vsyncInterval && cfg.leadAbs && cfg.pollAbs &&
++        vsyncPllAnchor && now >= vsyncPllAnchor &&
++        cfg.vsyncInterval <= UINT64_MAX / 16ull &&
++        (now - vsyncPllAnchor) <= cfg.vsyncInterval * 16ull &&
++        cfg.leadAbs <= UINT64_MAX - cfg.pollAbs) {
++        const uint64_t phase = (now - vsyncPllAnchor) % cfg.vsyncInterval;
++        const uint64_t rem = cfg.vsyncInterval - phase;
++        const uint64_t minCoarse = cfg.leadAbs + cfg.pollAbs;  // 450 us
++        if (rem > minCoarse && rem < cfg.vsyncInterval) {
++            uint64_t sleepAbs = rem - cfg.leadAbs;
++            const uint64_t maxSleep = cfg.vsyncInterval > cfg.leadAbs ? cfg.vsyncInterval - cfg.leadAbs : cfg.pollAbs;
++            if (sleepAbs > maxSleep)
++                sleepAbs = maxSleep;
++            if (sleepAbs > cfg.pollAbs && sleepAbs <= UINT64_MAX - now)
++                return {Mode::CoarseWakeAt, now + sleepAbs, true};
++        }
++    }
++
++    // Stage 2 (fine 150 us poll): unknown phase, within final 450 us, post-wake, or after overshoot.
++    if (cfg.pollAbs && cfg.pollAbs <= UINT64_MAX - now)
++        return {Mode::FineWakeAt, now + cfg.pollAbs, false};
++    return {Mode::FineTimeout150US, 0, false};
++}
++
++enum class LatchOutcome : uint8_t {
++    NoChange,         // !pllEnabled || pending || late
++    AnchorLocked,     // Stage 2 fine poll confirmed true VBLANK edge: vsyncPllAnchor = latchNow
++    CoarseOvershoot,  // Stage 1 coarse wake overshot VBLANK: vsyncPllAnchor = 0 (1-frame self-heal)
++};
++
++// Called on latch completion (when !(pending && !late)).
++// Always clears latchCoarseWake = false.
++inline LatchOutcome finishLatch(bool pllEnabled, bool pending, bool late, uint64_t latchNow,
++                                uint64_t &vsyncPllAnchor, bool &latchCoarseWake)
++{
++    LatchOutcome outcome = LatchOutcome::NoChange;
++    if (pllEnabled && !pending && !late) {
++        if (!latchCoarseWake) {
++            // Confirmed true VBLANK edge within [0, 150 us] via Stage 2 fine poll.
++            vsyncPllAnchor = latchNow;
++            outcome = LatchOutcome::AnchorLocked;
++        } else {
++            // Coarse wakeup overshot VBLANK (clock drift / wake-from-sleep / jitter):
++            // do NOT lock PLL onto a late coarse timestamp; reset anchor so next frame
++            // re-acquires the exact VBLANK edge via Stage 2 fine polling in 1 frame.
++            vsyncPllAnchor = 0;
++            outcome = LatchOutcome::CoarseOvershoot;
++        }
++    }
++    latchCoarseWake = false;
++    return outcome;
++}
++
++}  // namespace native_latch
+--- /dev/null
++++ b/iokit/Kernel/arm/OfficialGpuLicenses.txt
+@@ -0,0 +1,77 @@
++UniXNU/Adreno740 @ a8a41de8c65c903887083ad7e02ef2b69ab8cbde
++
++MIT License
++
++Copyright (c) 2026 NativeAdreno contributors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++
++UniXNU/GopFramebuffer @ 2bb3503f0d6206a14011abe5104448e82700f19d
++
++Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
++
++SPDX-License-Identifier: BSD-2-Clause-Patent
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice,
++   this list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice,
++   this list of conditions and the following disclaimer in the documentation
++   and/or other materials provided with the distribution.
++
++Subject to the terms and conditions of this license, each copyright holder
++and contributor hereby grants to those receiving rights under this license
++a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++(except for failure to satisfy the conditions of this license) patent
++license to make, have made, use, offer to sell, sell, import, and otherwise
++transfer this software, where such license applies only to those patent
++claims, already acquired or hereafter acquired, licensable by such copyright
++holder or contributor that are necessarily infringed by:
++
++(a) their Contribution(s) (the licensed copyrights of copyright holders and
++    non-copyrightable additions of contributors, in source or binary form)
++    alone; or
++
++(b) combination of their Contribution(s) with the work of authorship to
++    which such Contribution(s) was added by such copyright holder or
++    contributor, if, at the time the Contribution is added, such addition
++    causes such combination to be necessarily infringed. The patent license
++    shall not apply to any other combinations which include the
++    Contribution.
++
++Except as expressly stated above, no rights or licenses from any copyright
++holder or contributor is granted under this license, whether expressly, by
++implication, estoppel or otherwise.
++
++DISCLAIMER
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
++LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++POSSIBILITY OF SUCH DAMAGE.
