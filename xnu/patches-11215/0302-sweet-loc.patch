@@ -1,0 +1,11 @@
+LOC: register the explicitly requested, bounded modem LOC client
+
+Default-off; its root control sysctl is the only entry that requests a fix.
+No provider registration or coordinate injection is implemented by this module.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -124,2 +124,3 @@
+ bsd/dev/hakios.qmi.c		standard
++bsd/dev/hakios.loc.c		standard
+ bsd/dev/hakios.lx.c		standard

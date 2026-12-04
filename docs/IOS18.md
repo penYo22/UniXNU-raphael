@@ -92,10 +92,13 @@ compositor (backboardd went from up to 465 % CPU to ~0-25 %), touch unaffected, 
 Upstream starts backboardd on Chlorophyll from its `bgl-launch` wrapper (built on a Mac with the GL payload). Here
 backboardd links `bgmtl-env.dylib` and then `bgmtl-inject.dylib` (two extra LC_LOAD_DYLIBs, re-signed ad hoc with
 its identity and all 105 entitlements), and `bgmtl-env.dylib` does bgl-launch's Metal gate before the inject's
-constructor runs: `bgmtl-bb.arm` present, `bgmtl-bb.off` absent, libraries readable, `kern.sweet_gpu` reports
+constructor runs: `bgmtl-bb.arm` present, no manual or current-boot automatic `bgmtl-bb.off`, libraries readable, `kern.sweet_gpu` reports
 `state=on` (at boot backboardd starts before the driver has its firmware: that launch is stock and not counted), and
-the previous Metal launch of this boot (`kern.bootsessionuuid`) became healthy (otherwise `bgmtl-bb.off`). Then
-`BGMTL_BB=1`; the inject marks the launch healthy 10 s after its first completed command buffer. Its own watchdog
+any earlier Metal launch of this boot (`kern.bootsessionuuid`) became healthy. A failed launch creates an automatic
+`bgmtl-bb.off` containing its boot UUID. That automatic marker expires on a different verified boot; manual, empty,
+unknown, unreadable or malformed off files remain disabled. Legacy automatic markers are accepted only with their
+intact `alive=0` state identifying the earlier boot. A second failed attempt in the current boot still falls back.
+Then `BGMTL_BB=1`; the inject marks the launch healthy 10 s after its first completed command buffer. Its own watchdog
 (GPU lost, 3 failed command buffers, no completion within 60 s) writes `bgmtl-bb.off` and exits. An image without
 `sweetgpu=8` always gives a stock backboardd.
 

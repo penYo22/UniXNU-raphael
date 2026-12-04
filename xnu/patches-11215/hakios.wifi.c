@@ -172,6 +172,7 @@
 #include <sys/hakios.input.h>
 #include <sys/hakios.qmi.h>
 #include <sys/hakios.qrtr.h>
+#include <sys/hakios.loc.h>
 #include <sys/hakios.sta.h>
 #include <sys/proc.h>
 #include <sys/stat.h>
@@ -2425,6 +2426,7 @@ static struct {
 	bool up;                                /* the queues are found and ours to use */
 	bool broken;                            /* something in the DSP's queue was not understood: nothing more is read */
 	uint32_t features;
+	bool loc_channel_replaced;              /* LOC stays off until a full link_stop/step_link */
 	bool agreed;                            /* the versions are settled */
 	uint32_t their_channel;                 /* the DSP's number for IPCRTR; 0: it has not opened it */
 	bool asked, acknowledged, open;         /* our open sent; acknowledged; both ways done and our intents told */
@@ -2699,6 +2701,9 @@ glink_pump(void)
 			}
 			printf("wifi: glink: the DSP opens \"%s\" as its channel %u: acknowledged, and opened from our side as channel %u\n",
 			    name, message.param1, GLINK_US);
+			if (glink.their_channel != 0 && glink.their_channel != message.param1) {
+				glink.loc_channel_replaced = true;
+			}
 			glink.their_channel = message.param1;
 			glink_say(GLINK_OPEN_ACK, glink.their_channel, 0, NULL, 0);
 			if (!glink.asked) {
@@ -2798,6 +2803,7 @@ glink_pump(void)
 			glink_say(GLINK_CLOSE_ACK, message.param1, 0, NULL, 0);
 			if (message.param1 == glink.their_channel) {
 				printf("wifi: glink: THE DSP CLOSES \"%s\"\n", GLINK_CHANNEL);
+				glink.loc_channel_replaced = true;
 				glink.open = false;
 				glink.their_channel = 0;
 			}
@@ -2883,6 +2889,54 @@ glink_send(const void *data, uint32_t length)
 	glink_put(&header, sizeof(header), data, length);
 	lck_mtx_unlock(&glink_lock);
 	return 0;
+}
+
+/* LOC runs on the receive owner. It must never pump receive recursively or
+ * sleep waiting for a remote intent, since that would stall every QMI client. */
+static int
+glink_try_send(const void *data, uint32_t length)
+{
+	struct {
+		struct glink_message message;
+		uint32_t size, left;
+	} header = { { GLINK_DATA, GLINK_US, 0 }, length, 0 };
+	static uint64_t next_intent_request_us;
+	int found = -1;
+	bool fits = false;
+	int error = EAGAIN;
+
+	lck_mtx_lock(&glink_lock);
+	/* Other senders pump receive too; recheck channel replacement while locked. */
+	if (!glink.up || !glink.open || glink.broken || glink.loc_channel_replaced) {
+		error = ENOTCONN;
+		goto out;
+	}
+	if (length + sizeof(header) + 8 > glink.ours_size - GLINK_RESERVE) {
+		error = EMSGSIZE;
+		goto out;
+	}
+	for (unsigned n = 0; n < sizeof(glink.their_intents) / sizeof(glink.their_intents[0]); n++) {
+		if (!glink.their_intents[n].there || glink.their_intents[n].size < length) continue;
+		fits = true;
+		if (!glink.their_intents[n].in_use && (found < 0 || glink.their_intents[n].size < glink.their_intents[found].size)) {
+			found = (int)n;
+		}
+	}
+	if (found >= 0) {
+		header.message.param2 = glink.their_intents[found].id;
+		if (glink_put(&header, sizeof(header), data, length)) {
+			glink.their_intents[found].in_use = true;
+			error = 0;
+		}
+	} else if (!fits && now_us() >= next_intent_request_us) {
+		struct glink_message request = { GLINK_INTENT_REQUEST, GLINK_US, length };
+		if (glink_put(&request, sizeof(request), NULL, 0)) {
+			next_intent_request_us = now_us() + 100000;
+		}
+	}
+out:
+	lck_mtx_unlock(&glink_lock);
+	return error;
 }
 
 /* ---- QRTR -------------------------------------------------------------------------------------------- */
@@ -2997,6 +3051,34 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	packet->to_port = to_port;
 	memcpy(packet + 1, data, length);
 	error = glink_send(packet, (uint32_t)sizeof(*packet) + padded);
+	kfree_data(packet, sizeof(*packet) + padded);
+	qrtr_out += error == 0;
+	return error;
+}
+
+/* One attempt from the receive owner; unlike qrtr_out_packet this cannot
+ * wait for memory or for GLINK space. The caller retries EAGAIN later. */
+static int
+qrtr_try_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port,
+    const void *data, uint32_t length)
+{
+	struct qrtr_header *packet;
+	uint32_t padded;
+	int error;
+
+	if (data == NULL || length == 0 || length > HAKIOS_QRTR_MAX) return EMSGSIZE;
+	padded = (length + 3) & ~3u;
+	packet = kalloc_data(sizeof(*packet) + padded, Z_NOWAIT | Z_ZERO);
+	if (packet == NULL) return EAGAIN;
+	packet->version = 1;
+	packet->type = type;
+	packet->from_node = QRTR_US;
+	packet->from_port = from_port;
+	packet->size = length;
+	packet->to_node = to_node;
+	packet->to_port = to_port;
+	memcpy(packet + 1, data, length);
+	error = glink_try_send(packet, (uint32_t)sizeof(*packet) + padded);
 	kfree_data(packet, sizeof(*packet) + padded);
 	qrtr_out += error == 0;
 	return error;
@@ -3269,7 +3351,36 @@ qrtr_close(struct hakios_qrtr_port *port)
 	}
 }
 
-static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
+static int
+qrtr_try_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t length)
+{
+	if (port == NULL || port->number == 0 || length > HAKIOS_QRTR_MAX) return EINVAL;
+	return qrtr_try_out_packet(QRTR_DATA, port->number, node, to, data, (uint32_t)length);
+}
+
+/* LOC only closes from the receive owner. Clear the local registration first;
+ * a best-effort DEL_CLIENT cannot stall receive waiting for the modem. */
+static void
+qrtr_close_nowait(struct hakios_qrtr_port *port)
+{
+	struct qrtr_control gone;
+	uint32_t number;
+
+	if (port == NULL || port->number == 0) return;
+	lck_mtx_lock(&qrtr_lock);
+	number = port->number;
+	port->number = 0;
+	lck_mtx_unlock(&qrtr_lock);
+	gone = (struct qrtr_control){ .command = QRTR_DEL_CLIENT, .words = { QRTR_US, number } };
+	if (qrtr_peer_known) {
+		(void)qrtr_try_out_packet(QRTR_DEL_CLIENT, number, qrtr_peer, QRTR_CONTROL, &gone, sizeof(gone));
+	}
+}
+
+static const struct hakios_qrtr_ops qrtr_ops = {
+	.open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close,
+	.try_send = qrtr_try_send, .close_nowait = qrtr_close_nowait
+};
 
 /* ---- the link's thread -------------------------------------------------------------------------------- */
 
@@ -3291,11 +3402,12 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	struct smp2p words, last;
 	struct glink_packet *packet;
-	bool gave_up = false;
+	bool gave_up = false, loc_link_ready = false;
 
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
+		bool ready = false;
 		link_wait();
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
@@ -3313,12 +3425,17 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		for (;;) {
 			lck_mtx_lock(&glink_lock);
 			glink_pump();
+			ready = glink.up && glink.open && !glink.broken && !gave_up && !glink.loc_channel_replaced;
 			packet = glink.first;
 			if (packet != NULL) {
 				glink.first = packet->next;
 				glink.last = glink.first == NULL ? NULL : glink.last;
 			}
 			lck_mtx_unlock(&glink_lock);
+			if (!ready && loc_link_ready) {
+				hakios_loc_transport_down();
+				loc_link_ready = false;
+			}
 			if (packet == NULL) {
 				break;
 			}
@@ -3330,7 +3447,18 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
+		/* LOC has its own nonblocking sends; never call it under qrtr_calling. */
+		if (hakios_is_raphael()) {
+			if (ready) {
+				hakios_loc_poll();
+				loc_link_ready = true;
+			} else if (loc_link_ready) {
+				hakios_loc_transport_down();
+				loc_link_ready = false;
+			}
+		}
 	}
+	if (loc_link_ready) hakios_loc_transport_down();
 	link_runs = false;
 	thread_terminate(current_thread());
 }
@@ -3421,6 +3549,7 @@ step_link(void)
 	snprintf(last_write, sizeof(last_write), "step %u took up GLINK", step);
 	lck_mtx_lock(&glink_lock);
 	glink.features = GLINK_INTENT_REUSE;
+	glink.loc_channel_replaced = false;
 	glink.agreed = glink.asked = glink.acknowledged = glink.open = glink.broken = false;
 	glink.their_channel = glink.our_intent_count = glink.said = glink.heard = 0;
 	bzero(glink.their_intents, sizeof(glink.their_intents));
@@ -5635,6 +5764,7 @@ hakios_wifi_init(void)
 		PAS_WPSS = 4; WPSS_MEMORY = 0x8e000000u; WPSS_MEMORY_SIZE = 0x09600000u;
 		dsp_image_name = "modem";
 		hakios_qmi_set_transport(&qrtr_ops);
+		hakios_loc_configure(&qrtr_ops);
 		if (last_step == 0) {
 			whole = whole_runs = true;
 			last_step = 15;

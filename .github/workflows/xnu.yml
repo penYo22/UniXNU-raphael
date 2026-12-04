@@ -69,11 +69,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check framebuffer patches and host regressions
+      - name: Check patch series and host regressions
         run: |
           python3 tools/raphael/check-patch-series.py
           python3 tools/raphael/test-fb-deadlines.py
           python3 tools/raphael/test-gps-status.py
+          bash tools/raphael/test-pacemu.sh
+          python3 tools/raphael/test-pac-fault.py
+          python3 tools/raphael/test-bgmtl-env.py
+          python3 tools/raphael/test-loc-bridge.py
+          python3 tools/raphael/test-loc-transport.py
 
       - name: Fetch build script
         run: |
@@ -94,6 +99,7 @@ jobs:
           # loop above only carries *.patch/*.sh, and these keep their original names so the stage
           # script finds them next to itself.
           cp xnu/patches-11215/sweet_scanout.c xnu/patches-11215/sweet_scanout.h 'dxb/patches/15.0/'
+          cp xnu/patches-11215/sweet_pacemu.h xnu/patches-11215/sweet_loc_protocol.h 'dxb/patches/15.0/'
           cp xnu/patches-11215/raphael_dsi.c xnu/patches-11215/raphael_dsi.h 'dxb/patches/15.0/'
           # ... and the Wi-Fi glue (0290): the sources stay next to their stage script.
           cp xnu/patches-11215/hakios.*.c xnu/patches-11215/hakios.*.h 'dxb/patches/15.0/'

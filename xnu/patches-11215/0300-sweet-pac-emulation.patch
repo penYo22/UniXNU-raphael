@@ -1,0 +1,153 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6254,7 +6254,19 @@ sweet_proc_is_arm64e(struct proc *p)
+ 	return p != PROC_NULL && p->p_cputype == CPU_TYPE_ARM64 &&
+ 	       (p->p_cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E;
+ }
+ 
++/* Independent, default-off gate for the EL0 PAC trap handler in sleh.c. */
++bool
++sweet_pacemu_enabled(void)
++{
++	static int state = -1;
++	if (state < 0) {
++		uint32_t value = 0;
++		state = PE_parse_boot_argn("sweetpacemu", &value, sizeof(value)) && value != 0;
++	}
++	return state > 0;
++}
++
+ _Atomic uint64_t libmalloc_experiment_factors = 0;
+ 
+ static int
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -38,5 +38,6 @@
+ #include <arm64/instructions.h>
+ #include <arm64/sweet_fjcvtzs.h>
++#include <arm64/sweet_pacemu.h>
+ 
+ #include <kern/debug.h>
+ #include <kern/restartable.h>
+@@ -168,7 +168,8 @@ static void handle_uncategorized(arm_saved_state_t *);
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
+ 
+ /* kern_exec.c: boot-arg sweetarm64e=1 (iOS 18 arm64e userland on a CPU without PAuth/JSCVT) */
+ extern bool sweet_arm64e_enabled(void);
++extern bool sweet_pacemu_enabled(void);
+ 
+ static void handle_breakpoint(arm_saved_state_t *, uint64_t) __dead2;
+ 
+@@ -1120,5 +1122,95 @@ sweet_emulate_fjcvtzs(arm_saved_state_t *state, uint32_t instr)
+ 	return true;
+ }
+ 
++static int
++sweet_pac_copyin64(void *ctx __unused, uint64_t addr, uint64_t *value)
++{
++	return copyin((user_addr_t)VM_USER_STRIP_TBI(addr), (char *)value, sizeof(*value));
++}
++
++static void __dead2
++sweet_pac_fault(arm_saved_state_t *state, uint64_t addr)
++{
++	thread_t thread = current_thread();
++	mach_exception_data_type_t codes[2] = {
++	    KERN_INVALID_ADDRESS, (mach_exception_data_type_t)addr
++	};
++	if (thread->machine.recover_esr != 0) {
++		uint64_t esr = thread->machine.recover_esr & ~ESR_EC_MASK;
++		set_saved_state_esr(state, esr | ((uint64_t)ESR_EC_DABORT_EL0 << ESR_EC_SHIFT));
++		set_saved_state_far(state, thread->machine.recover_far);
++		codes[1] = (mach_exception_data_type_t)thread->machine.recover_far;
++		/* copyin exposes errno, not the underlying vm_fault result.
++		 * Recognize permission faults; other syndromes keep the fallback.
++		 */
++		switch (ISS_DA_FSC(thread->machine.recover_esr)) {
++		case FSC_PERMISSION_FAULT_L1:
++		case FSC_PERMISSION_FAULT_L2:
++		case FSC_PERMISSION_FAULT_L3:
++			codes[0] = KERN_PROTECTION_FAILURE;
++			break;
++		default:
++			break;
++		}
++	}
++	exception_triage(EXC_BAD_ACCESS, codes, 2);
++	__builtin_unreachable();
++}
++
++static bool
++sweet_emulate_pac(arm_saved_state_t *state, uint32_t instr)
++{
++	static uint32_t logged[SWEET_PACC_COUNT];
++	thread_t thread = current_thread();
++	struct sweet_pac_insn decoded;
++	struct sweet_pac_cpu cpu;
++	uint64_t fault_addr = 0;
++	const uint64_t pc = get_saved_state_pc(state);
++
++	if (!sweet_pac_decode(instr, &decoded)) {
++		return false;
++	}
++
++	for (unsigned i = 0; i < 29; i++) {
++		cpu.x[i] = (uint64_t)get_saved_state_reg(state, i);
++	}
++	cpu.x[29] = (uint64_t)get_saved_state_fp(state);
++	cpu.x[30] = (uint64_t)get_saved_state_lr(state);
++	cpu.sp = (uint64_t)get_saved_state_sp(state);
++	cpu.pc = pc;
++	cpu.written = 0;
++
++	thread->machine.recover_esr = 0;
++	thread->machine.recover_far = 0;
++	switch (sweet_pac_execute(instr, &cpu, sweet_pac_copyin64, NULL, &fault_addr)) {
++	case SWEET_PAC_DONE:
++		break;
++	case SWEET_PAC_FAULT:
++		sweet_pac_fault(state, fault_addr);
++	default:
++		return false;
++	}
++
++	for (uint32_t mask = cpu.written; mask != 0; mask &= mask - 1) {
++		const unsigned reg = (unsigned)__builtin_ctz(mask);
++		if (reg < 29) {
++			set_user_saved_state_reg(state, reg, (register_t)cpu.x[reg]);
++		} else if (reg == 29) {
++			set_saved_state_fp(state, (register_t)cpu.x[29]);
++		} else if (reg == 30) {
++			set_user_saved_state_lr(state, (register_t)cpu.x[30]);
++		} else {
++			set_saved_state_sp(state, (register_t)cpu.sp);
++		}
++	}
++	set_user_saved_state_pc(state, (register_t)cpu.pc);
++
++	if (os_atomic_inc_orig(&logged[decoded.cls], relaxed) == 0) {
++		printf("SWEET: emulating %s 0x%08x at pc=0x%llx\n", sweet_pac_class_name(decoded.cls), instr,
++		    (unsigned long long)pc);
++	}
++	return true;
++}
++
+ /*
+  * Uncategorized exceptions are a catch-all for general execution errors.
+@@ -1198,8 +1304,14 @@ handle_uncategorized(arm_saved_state_t *state)
+ 	if (sweet_is_fjcvtzs(instr) && PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
+ 	    sweet_arm64e_enabled() && sweet_emulate_fjcvtzs(state, instr)) {
+ 		return;
+ 	}
+ 
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && sweet_arm64e_enabled() &&
++	    sweet_pacemu_enabled() &&
++	    sweet_emulate_pac(state, instr)) {
++		return;
++	}
++
+ 	/*
+ 	 * Check for GDB breakpoint via illegal opcode.
+ 	 */
