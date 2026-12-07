@@ -1,6 +1,6 @@
 # Official UniXNU GPU helpers on Raphael (2026-12-05)
 
-This branch adapts two official components to the existing A640/iOS 18 driver. It preserves the captured working baseline at `054b31f3eb65ebb7fb0956a2a7866e567f718822` and adds patch 0303 after the existing deadline and expired-swap fixes.
+This branch adapts two official components to the existing A640/iOS 18 driver. It preserves the captured working baseline at `054b31f3eb65ebb7fb0956a2a7866e567f718822` and adds patch 0303 after the existing deadline and expired-swap fixes. The [2026-12-07 upstream review](RAPHAEL-OFFICIAL-GPU-20261207.md) records the newer A740 pin, its prerequisites, and the traceable kernel-build workflow.
 
 ## Pinned sources and scope
 
