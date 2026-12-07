@@ -141,6 +141,7 @@ jobs:
           xcodebuild -version
           xcrun --find iig
           echo "XCODE_VER=$(xcodebuild -version | tr '\n ' '--')" >> "$GITHUB_ENV"
+          echo "SDK_BUILD=$(xcrun --sdk macosx --show-sdk-build-version)" >> "$GITHUB_ENV"
           ccache --version | head -1
 
       # Host tools (mig, ctfconvert/ctfmerge/ctfdump, availability.pl) are built from Apple's
@@ -196,7 +197,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: xnu-deps/build/ath10k
-          key: ath10k-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mk-ath10k.py', 'wifi/lx/**') }}
+          key: ath10k-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VER }}-${{ env.SDK_BUILD }}-arm64-macos15.2-${{ hashFiles('tools/mk-ath10k.py', 'wifi/lx/**') }}
 
       - name: Build the Wi-Fi driver object (ath10k.o)
         run: |
@@ -213,6 +214,9 @@ jobs:
           # The kernel is a macOS-target build, so the object must be too.
           ATH10K_TARGET=arm64-apple-macos15.2 THEOS="$RUNNER_TEMP/theos" python3 tools/mk-ath10k.py
           ls -l xnu-deps/build/ath10k/out/ath10k.o
+
+      - name: Record source and toolchain provenance
+        run: python3 tools/raphael/write-kernel-provenance.py capture
 
       - name: Build
         id: kernel
@@ -251,7 +255,7 @@ jobs:
           done
           echo "failed objects: $objs"
           if [ -n "$srcs" ]; then
-            XNU_CC_TARGET=arm64-apple-macos26.0 python3 tools/xnu-cc.py dxb/build.log dxb $srcs --per-file > out/recompile.txt 2>&1 || true
+            python3 tools/xnu-cc.py dxb/build.log dxb $srcs --per-file > out/recompile.txt 2>&1 || true
             grep -E "error" out/recompile.txt | head -150
             { echo '### failed compiles, re-run serially'; echo '```'; grep -E "error" out/recompile.txt | head -80; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -315,6 +319,9 @@ jobs:
             cp -R dxb/fakeroot/System/Library/Kernels/. out/
             name=$(printf 'kernel.%s.%s' "$KERNEL_CONFIG" "$MACHINE_CONFIG" | tr '[:upper:]' '[:lower:]')
             (cd out && test -f "$name" && test -s "$name" && shasum -a 256 "$name" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+          fi
+          if [ -f out/build-provenance.json ]; then
+            python3 tools/raphael/write-kernel-provenance.py finish --outcome "$BUILD_OUTCOME"
           fi
 
       - name: Upload kernel and build logs
