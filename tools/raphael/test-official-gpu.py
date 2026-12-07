@@ -199,11 +199,12 @@ def main():
         assert release.index('fSurfaceIndex.erase(') < release.index('waitFence(')
         assert 'sweetfb_officiallatch' in fb and 'const int gate = fb->gpuGateOpen' in fb
         include = tmp / 'iokit/Kernel/arm'
-        (tmp / 'IOKit').mkdir()
-        (tmp / 'IOKit/IOLib.h').write_text(SHIM)
+        shim = tmp / 'host-shim'
+        (shim / 'IOKit').mkdir(parents=True)
+        (shim / 'IOKit/IOLib.h').write_text(SHIM)
         test = tmp / 'bindings.cpp'
         test.write_text(HARNESS.replace('// SURFACE_METHOD', body).replace('// LATCH_METHOD', latch))
-        flags = ['-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-I' + str(tmp), '-I' + str(include)]
+        flags = ['-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-I' + str(shim), '-I' + str(include)]
         if args.sanitize:
             flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
         binary = tmp / 'bindings'
