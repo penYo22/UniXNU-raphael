@@ -67,6 +67,7 @@ def main():
 
     try:
         run('sysctl-contract', [sys.executable, HERE / 'test_sysctl_contract.py'])
+        run('ios-import-audit', [sys.executable, HERE / 'test_ios_imports.py'])
         copied = json.loads((HERE / 'source-provenance.json').read_text(encoding='utf-8-sig'))['copied']
         for row in copied:
             need(before[row['name']] == {'bytes': row['bytes'], 'sha256': row['sha256']}, 'Preserved source changed')

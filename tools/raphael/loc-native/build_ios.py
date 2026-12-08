@@ -18,6 +18,9 @@ import sys
 HERE = Path(__file__).resolve().parent
 MAX_LOG = 1024 * 1024
 ALLOWED_IMPORTS = {
+    # Apple Clang emits these libSystem/compiler-runtime helpers for the fixed
+    # stack frame, uint128 timebase division and zero initialization respectively.
+    '___chkstk_darwin', '___udivti3', '_bzero',
     '___error', '___stack_chk_fail', '___stack_chk_guard', '___stderrp', '___stdoutp',
     '_close', '_fflush', '_fchmod', '_flock', '_fprintf', '_fputs', '_fstat', '_fstat$INODE64',
     '_fsync', '_geteuid', '_mach_absolute_time', '_mach_timebase_info', '_memcmp', '_memcpy',
@@ -46,6 +49,15 @@ def write_json(path, value):
         stream.write('\n')
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def audit_imports(undefined):
+    imports = sorted({line.split()[-1] for line in undefined.splitlines() if line.strip()})
+    need(set(imports) <= ALLOWED_IMPORTS,
+         'Unexpected imports: ' + repr(sorted(set(imports) - ALLOWED_IMPORTS)))
+    need({'_sysctlbyname', '_mach_absolute_time', '_mach_timebase_info', '_flock'} <= set(imports),
+         'Real Darwin glue imports missing')
+    return imports
 
 
 def sources():
@@ -126,10 +138,7 @@ def main():
         dylibs = [line.strip().split(' (', 1)[0] for line in dependencies.splitlines()[1:] if line.strip()]
         need(dylibs == ['/usr/lib/libSystem.B.dylib'], 'Unexpected dynamic library dependency')
         undefined, _ = run('imports', ['xcrun', 'nm', '-u', str(output)])
-        imports = sorted({line.split()[-1] for line in undefined.splitlines() if line.strip()})
-        need(set(imports) <= ALLOWED_IMPORTS, 'Unexpected imports: ' + repr(sorted(set(imports) - ALLOWED_IMPORTS)))
-        need({'_sysctlbyname', '_mach_absolute_time', '_mach_timebase_info', '_flock'} <= set(imports),
-             'Real Darwin glue imports missing')
+        imports = audit_imports(undefined)
         write_json(logs / 'imports.json', {'imports': imports, 'allowed': sorted(ALLOWED_IMPORTS)})
         need(report['sources'] == sources(), 'Sources changed while building')
         raw = output.read_bytes()

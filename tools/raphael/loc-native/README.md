@@ -118,7 +118,13 @@ to find the real SDK and compiler, compiles strict C11 for
 `arm64-apple-ios18.0`, then ad-hoc signs and verifies the executable. It checks
 MH_EXECUTE/arm64, the iOS 18 platform load command, the code signature, sole
 libSystem dependency, explicit import allowlist and actual Darwin sysctl/time/
-flock imports. No fake SDK, handwritten `stat` layout or libSystem stub is used.
+flock imports. The allowlist includes the exact Apple compiler/runtime helpers
+`___chkstk_darwin` (stack probing), `___udivti3` (128-bit timebase division), and
+`_bzero` (zero initialization), observed in the successfully linked SDK build of
+run 48109220435. They do not add a library dependency. The production import
+audit is tested with that run's exact 31-symbol output and rejects foreign imports
+and missing required Darwin interfaces. No fake SDK, handwritten `stat` layout
+or libSystem stub is used.
 
 Logs (including failures), SDK/compiler details, imports and signature checks go
 to `out/loc-native.build/`. A final `manifest.json` exists only when every check
