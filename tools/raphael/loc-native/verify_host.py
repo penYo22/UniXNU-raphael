@@ -76,7 +76,7 @@ def main():
         ):
             cc = shutil.which(compiler)
             need(cc is not None, compiler + ' unavailable')
-            common = [cc, '-DLOC_CLI_HOST_TEST=1', '-D_POSIX_C_SOURCE=200809L', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pedantic', *extra]
+            common = [cc, '-DLOC_CLI_HOST_TEST=1', '-D_DARWIN_C_SOURCE=1', '-D_POSIX_C_SOURCE=200809L', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pedantic', *extra]
             core = output / (label + '-core')
             run(label + '-core-build', [*common, HERE / 'loc_native.c', HERE / 'loc_darwin.c',
                                        HERE / 'test_loc_native.c', '-o', core])
@@ -86,7 +86,7 @@ def main():
                                       HERE / 'test_loc_cli.c', '-o', cli])
             run(label + '-cli-run', [cli])
         stub = output / 'host-cli-stub'
-        run('host-cli-build', ['clang', '-DLOC_CLI_HOST_TEST=1', '-D_POSIX_C_SOURCE=200809L', '-std=c11', '-Wall', '-Wextra',
+        run('host-cli-build', ['clang', '-DLOC_CLI_HOST_TEST=1', '-D_DARWIN_C_SOURCE=1', '-D_POSIX_C_SOURCE=200809L', '-std=c11', '-Wall', '-Wextra',
                                '-Werror', '-pedantic', '-O2', HERE / 'loc_native.c', HERE / 'loc_darwin.c',
                                HERE / 'loc_cli.c', '-o', stub])
         run('cli-help', [stub, '--help'])

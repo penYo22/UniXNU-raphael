@@ -24,6 +24,10 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      native_only:
+        description: Build only the native LOC diagnostic without rebuilding the kernel
+        type: boolean
+        default: false
       upload_buildtree:
         description: Also package and upload the diagnostic XNU source/build tree
         type: boolean
@@ -89,6 +93,7 @@ jobs:
           retention-days: 7
 
   build:
+    if: ${{ !inputs.native_only }}
     # 15.x sources (xnu-11215): macos-15 with Xcode 16.2 (the macOS 15.2/15.3 era toolchain).
     runs-on: macos-15-intel
     timeout-minutes: 120

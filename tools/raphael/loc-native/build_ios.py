@@ -105,7 +105,7 @@ def main():
         run('xcode-version', ['xcodebuild', '-version'])
         run('os-version', ['sw_vers'])
         command = [compiler, '-target', 'arm64-apple-ios18.0', '-isysroot', sdk,
-                   '-std=c11', '-Wall', '-Wextra', '-Werror', '-pedantic', '-Os', '-fno-common',
+                   '-D_DARWIN_C_SOURCE=1', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pedantic', '-Os', '-fno-common',
                    str(HERE / 'loc_native.c'), str(HERE / 'loc_darwin.c'), str(HERE / 'loc_cli.c'),
                    '-Wl,-fatal_warnings', '-o', str(output)]
         run('compile-link', command)
