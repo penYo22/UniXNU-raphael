@@ -17,6 +17,8 @@ GPU_SOURCES = (
     'iokit/Kernel/arm/SweetFramebuffer.cpp',
     'iokit/Kernel/arm/NativeAdrenoHandleIndex.h',
     'iokit/Kernel/arm/NativeLatchSchedule.h',
+    'bsd/dev/sweet_fb.c',
+    'bsd/sys/sweet_fb_stats.h',
 )
 
 

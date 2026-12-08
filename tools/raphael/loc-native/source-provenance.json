@@ -1,0 +1,42 @@
+﻿{
+    "schema_version":  1,
+    "purpose":  "Byte-exact reuse of protected native LOC core; not an Apple provider",
+    "copied":  [
+                   {
+                       "name":  "loc_native.c",
+                       "original_path":  "E:\\Codex\\2026-11-29\\sileo-safari-app-gps\\work\\weather-native-provider-worktree\\tools\\raphael\\loc-native\\loc_native.c",
+                       "bytes":  18454,
+                       "sha256":  "26108a4e47616c2957dd1daa552f68d098e5544f3841c1d58f3072fa5ba1dbb9"
+                   },
+                   {
+                       "name":  "loc_native.h",
+                       "original_path":  "E:\\Codex\\2026-11-29\\sileo-safari-app-gps\\work\\weather-native-provider-worktree\\tools\\raphael\\loc-native\\loc_native.h",
+                       "bytes":  4988,
+                       "sha256":  "9dec99659dbc39aadb0ecf1106626e1314d512e696d5d9c282873aa4c71178f7"
+                   },
+                   {
+                       "name":  "loc_darwin.c",
+                       "original_path":  "E:\\Codex\\2026-11-29\\sileo-safari-app-gps\\work\\weather-native-provider-worktree\\tools\\raphael\\loc-native\\loc_darwin.c",
+                       "bytes":  3727,
+                       "sha256":  "e15b8bd14a09897fe916a36001374f2e33b30268796b8b5b238d547ba74da757"
+                   },
+                   {
+                       "name":  "loc_darwin.h",
+                       "original_path":  "E:\\Codex\\2026-11-29\\sileo-safari-app-gps\\work\\weather-native-provider-worktree\\tools\\raphael\\loc-native\\loc_darwin.h",
+                       "bytes":  819,
+                       "sha256":  "84ec10cdf124c985258a5e5a60964d11106dd94592bba196000332633d521380"
+                   },
+                   {
+                       "name":  "test_loc_native.c",
+                       "original_path":  "E:\\Codex\\2026-11-29\\sileo-safari-app-gps\\work\\weather-native-provider-worktree\\tools\\raphael\\loc-native\\test_loc_native.c",
+                       "bytes":  25979,
+                       "sha256":  "ae55274d0f6038e84cf2842edc59014206bbef62448bef3fffac038d73e7b659"
+                   },
+                   {
+                       "name":  "test_sysctl_contract.py",
+                       "original_path":  "E:\\Codex\\2026-11-29\\sileo-safari-app-gps\\work\\weather-native-provider-worktree\\tools\\raphael\\loc-native\\test_sysctl_contract.py",
+                       "bytes":  1464,
+                       "sha256":  "80492cb5b5324c7f1b9fa8aee2fca660e334567595ff3e1370a745076d870a81"
+                   }
+               ]
+}

@@ -1,0 +1,82 @@
+Raphael: allow nonblocking scanout to observe the hardware latch phase
+
+Keep 0271's immediate SwapWait result in GPU scanout mode. The work-loop
+latch watcher already observes the MDP flush independently of SwapWait,
+so allow that observation and the official scheduler when early scanout
+is active. Preserve explicit vsyncalign=0 and officiallatch=0 rollback.
+
+Use one internal 2048-byte statistics limit in the formatter and sysctl
+cache. The field names, values, and v1 text protocol stay unchanged.
+The header is included from its source location because iokit sees the
+exported BSD headers, not every new private header under bsd/sys.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -38,6 +38,7 @@
+  */
+ #include "SweetSurface.h"
+ #include "NativeLatchSchedule.h"
++#include "../../../bsd/sys/sweet_fb_stats.h"
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_bootlog_stop(void);     /* osfmk/console/video_console.c: the -v boot log stops at the first frame */
+@@ -160,7 +161,7 @@
+ #define SWEET_FB_VSYNC_US               16667
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+ #define SWEET_FB_BL_STEPS               12      /* vsyncs of backlight ramp */
+-#define SWEET_FB_STATS_MAX              1024    /* kern.sweet_fb line (bsd/dev/sweet_fb.c) */
++#define SWEET_FB_STATS_MAX              SWEET_FB_STATS_TEXT_MAX
+ #define SWEET_FB_HUD_ROWS               6       /* patch 0213: text rows of the performance HUD */
+ #define SWEET_FB_HUD_COLS               26      /* and columns (8x16 glyph cells) */
+ #define SWEET_FB_HUD_PERIOD_US          500000  /* text refresh: twice a second */
+@@ -1029,7 +1030,13 @@
+ 					    fLatchConfirm ? 1 : 0, lg < 0 ? 0 : lg, fNoReplace ? 1 : 0, fVsyncSmooth ? 1 : 0);
+ 				}
+ 				fSwapSync = fEarly && ss != 0;
+-				fVsyncAlign = fSwapSync && va != 0;
++				/*
++				 * 0304: the work-loop latch watcher observes flush completion without a
++				 * blocking SwapWait. Keep scanout's immediate answer (0271), while
++				 * allowing its real busy-to-clear observations to align the vsync timer.
++				 * Other paths still require their original synchronous completion mode.
++				 */
++				fVsyncAlign = fEarly && (fSwapSync || fScanout) && va != 0;
+ 				if (fEarly) {
+ 					IOLog("SWEET FB: swap completion %s (depth %u: SwapWait(N) waits for swap N%s to latch; sweetfb_swapsync=0 = answer at once), vsync timer %s\n",
+ 					    fSwapSync ? "honest" : "immediate", fSwapDepth, fSwapDepth == 1 ? "" : "-1", fVsyncAlign ? "follows the observed latch (sweetfb_vsyncalign=0 = free running)" : "free running");
+@@ -1098,6 +1105,7 @@
+ 		if (fSwapTimer == NULL || fWorkLoop->addEventSource(fSwapTimer) != kIOReturnSuccess) {
+ 			OSSafeReleaseNULL(fSwapTimer);
+ 			fEarly = false;
++			fVsyncAlign = false;    /* no latch watcher: retain the free-running timer */
+ 			IOLog("SWEET FB: no swap timer: direct frames wait for the vsync tick\n");
+ 		}
+ 	}
+--- a/bsd/dev/sweet_fb.c
++++ b/bsd/dev/sweet_fb.c
+@@ -18,8 +18,9 @@
+ #include <sys/kauth.h>
+ #include <kern/kalloc.h>
+ #include <string.h>
++#include "../sys/sweet_fb_stats.h"
+ 
+-#define SWEET_FB_TEXT_MAX 1024
++#define SWEET_FB_TEXT_MAX SWEET_FB_STATS_TEXT_MAX
+ 
+ static char sweet_fb_text[2][SWEET_FB_TEXT_MAX];
+ static volatile unsigned sweet_fb_cur;
+--- /dev/null
++++ b/bsd/sys/sweet_fb_stats.h
+@@ -0,0 +1,12 @@
++/* Internal display statistics text capacity, including the terminating NUL.
++ * Shared by SweetFramebuffer.cpp and bsd/dev/sweet_fb.c; the v1 field grammar
++ * is unchanged. Keep both producer and cache large enough for every field at
++ * its type maximum (including the trailing scanout fields).
++ */
++#ifndef SWEET_FB_STATS_H
++#define SWEET_FB_STATS_H
++
++#define SWEET_FB_STATS_TEXT_MAX 2048
++
++#endif /* SWEET_FB_STATS_H */
++
