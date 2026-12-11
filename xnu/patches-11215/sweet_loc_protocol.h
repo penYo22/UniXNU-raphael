@@ -10,6 +10,7 @@
 #include <string.h>
 #endif
 #define SL_MAX_PACKET 4096u
+#define SL_MAX_SV_PACKET (7u + 9476u) /* QMI header plus maximum GNSS SV Info payload. */
 #define SL_COMMAND_MS 3000u
 #define SL_LOOKUP_MS 5000u
 #define SL_RECORDS 8u
@@ -24,6 +25,11 @@ enum sl_outcome { SL_NONE, SL_GNSS, SL_POSITION, SL_STOPPED, SL_TIMEOUT,
     SL_SERVER_GONE, SL_TRANSPORT_DOWN, SL_QMI_ERROR, SL_SEND_ERROR, SL_POSITION_ERROR };
 enum sl_reject_reason { SL_REJECT_NONE, SL_REJECT_SOURCE, SL_REJECT_DEADLINE,
     SL_REJECT_MALFORMED, SL_REJECT_OTHER };
+enum sl_bad_reason { SL_BAD_NONE, SL_BAD_FRAME, SL_BAD_RESPONSE_TLVS, SL_BAD_RESPONSE_RESULT,
+    SL_BAD_POSITION_TLVS, SL_BAD_POSITION_FIELDS, SL_BAD_POSITION_SESSION, SL_BAD_POSITION_COORDINATES,
+    SL_BAD_POSITION_ACCURACY, SL_BAD_SV_TLVS, SL_BAD_SV_ALTITUDE, SL_BAD_SV_LEGACY_SIZE,
+    SL_BAD_SV_EXPANDED_SIZE, SL_BAD_ENGINE_TLVS, SL_BAD_ENGINE_STATE, SL_BAD_REASONS };
+enum sl_bad_type { SL_BAD_OTHER, SL_BAD_RESPONSE, SL_BAD_POSITION, SL_BAD_SV, SL_BAD_ENGINE, SL_BAD_TYPES };
 struct sl_client {
     enum sl_state state; enum sl_outcome outcome;
     uint32_t generation, node, port, malformed, ignored, send_error;
@@ -32,6 +38,11 @@ struct sl_client {
     uint32_t intermediate_indications;
     uint32_t reject_source, reject_deadline, reject_malformed, reject_other;
     uint32_t reject_last_length, reject_last_node, reject_last_port;
+    uint32_t bad_by_type[SL_BAD_TYPES], bad_by_reason[SL_BAD_REASONS];
+    uint32_t bad_last_length, sv_expanded_indications, sv_unknown_status;
+    enum sl_bad_reason bad_last_reason;
+    uint16_t bad_last_transaction, bad_last_message;
+    uint8_t bad_last_flag;
     uint16_t next_txn, txn, message, qmi_error;
     uint16_t reject_last_transaction, reject_last_message;
     uint8_t session, reject_last_reason, reject_last_flag;
@@ -49,15 +60,38 @@ static inline void sl_inc(uint32_t *value) { if (*value != UINT32_MAX) ++*value;
 /* Keep only transport metadata for rejected packets; never retain their payload. */
 static inline void sl_reject(struct sl_client *c, uint8_t reason, uint32_t node, uint32_t port,
     const uint8_t *p, size_t length) {
-    if (reason == 1) sl_inc(&c->reject_source);
-    else if (reason == 2) sl_inc(&c->reject_deadline);
-    else if (reason == 3) sl_inc(&c->reject_malformed);
+    if (reason == SL_REJECT_SOURCE) sl_inc(&c->reject_source);
+    else if (reason == SL_REJECT_DEADLINE) sl_inc(&c->reject_deadline);
+    else if (reason == SL_REJECT_MALFORMED) sl_inc(&c->reject_malformed);
     else sl_inc(&c->reject_other);
     c->reject_last_reason = reason; c->reject_last_node = node; c->reject_last_port = port;
     c->reject_last_length = length > UINT32_MAX ? UINT32_MAX : (uint32_t)length;
     c->reject_last_flag = p && length ? p[0] : 0;
     c->reject_last_transaction = p && length >= 3 ? sl_r16(p + 1) : 0;
     c->reject_last_message = p && length >= 5 ? sl_r16(p + 3) : 0;
+}
+/* Malformed packets are from the current endpoint. Keep their last header
+ * separately so a late but well-formed packet cannot erase the evidence. */
+static inline bool sl_bad_packet(struct sl_client *c, enum sl_bad_reason reason,
+    uint32_t node, uint32_t port, const uint8_t *p, size_t length) {
+    sl_inc(&c->malformed);
+    sl_reject(c, SL_REJECT_MALFORMED, node, port, p, length);
+    c->bad_last_reason = reason;
+    c->bad_last_length = c->reject_last_length;
+    c->bad_last_flag = c->reject_last_flag;
+    c->bad_last_transaction = c->reject_last_transaction;
+    c->bad_last_message = c->reject_last_message;
+    enum sl_bad_type type = SL_BAD_OTHER;
+    if (c->bad_last_flag == 2 && c->bad_last_message >= 0x21 && c->bad_last_message <= 0x23)
+        type = SL_BAD_RESPONSE;
+    else if (c->bad_last_flag == 4) {
+        if (c->bad_last_message == 0x24) type = SL_BAD_POSITION;
+        if (c->bad_last_message == 0x25) type = SL_BAD_SV;
+        if (c->bad_last_message == 0x2b) type = SL_BAD_ENGINE;
+    }
+    sl_inc(&c->bad_by_type[type]);
+    sl_inc(&c->bad_by_reason[reason]);
+    return false;
 }
 static inline void sl_w16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static inline void sl_w32(uint8_t *p, uint32_t v) { for (unsigned i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
@@ -116,25 +150,26 @@ static inline const uint8_t *sl_field(const uint8_t *p, size_t n, unsigned tag, 
 static inline bool sl_coordinate(const uint8_t *p, uint64_t limit) {
     return (sl_r64(p) & UINT64_C(0x7fffffffffffffff)) <= limit;
 }
-static inline bool sl_position(struct sl_client *c, const uint8_t *p, size_t n) {
+static inline enum sl_bad_reason sl_position(struct sl_client *c, const uint8_t *p, size_t n) {
     static const uint8_t tags[] = { 1, 2, 0x10, 0x11, 0x12, 0x23, 0x25 };
     static const uint8_t widths[] = { 4, 1, 8, 8, 4, 4, 8 };
     size_t size; const uint8_t *v;
     for (unsigned i = 0; i < sizeof(tags); i++) {
-        v = sl_field(p, n, tags[i], &size); if (v && size != widths[i]) return false;
+        v = sl_field(p, n, tags[i], &size); if (v && size != widths[i]) return SL_BAD_POSITION_FIELDS;
     }
-    v = sl_field(p, n, 1, &size); if (!v || size != 4) return false;
+    v = sl_field(p, n, 1, &size); if (!v) return SL_BAD_POSITION_FIELDS;
     uint32_t status = sl_r32(v);
-    v = sl_field(p, n, 2, &size); if (!v || size != 1 || v[0] != c->session) return false;
+    v = sl_field(p, n, 2, &size); if (!v) return SL_BAD_POSITION_FIELDS;
+    if (v[0] != c->session) return SL_BAD_POSITION_SESSION;
     if (status == 0) {
         v = sl_field(p, n, 0x10, &size);
-        if (!v || !sl_coordinate(v, UINT64_C(0x4056800000000000))) return false;
+        if (!v || !sl_coordinate(v, UINT64_C(0x4056800000000000))) return SL_BAD_POSITION_COORDINATES;
         v = sl_field(p, n, 0x11, &size);
-        if (!v || !sl_coordinate(v, UINT64_C(0x4066800000000000))) return false;
+        if (!v || !sl_coordinate(v, UINT64_C(0x4066800000000000))) return SL_BAD_POSITION_COORDINATES;
         v = sl_field(p, n, 0x12, &size);
         if (v) {
             uint32_t bits = sl_r32(v), magnitude = bits & 0x7fffffffu;
-            if (magnitude >= 0x7f800000u || ((bits & 0x80000000u) && magnitude)) return false;
+            if (magnitude >= 0x7f800000u || ((bits & 0x80000000u) && magnitude)) return SL_BAD_POSITION_ACCURACY;
         }
     }
     c->session_status = status;
@@ -143,60 +178,76 @@ static inline bool sl_position(struct sl_client *c, const uint8_t *p, size_t n) 
         c->satellite = status == 0 && v && (sl_r32(v) & 1u);
         c->report_outcome = status != 0 ? SL_POSITION_ERROR : c->satellite ? SL_GNSS : SL_POSITION;
     }
-    return true;
+    return SL_BAD_NONE;
 }
-/* GNSS SV Info uses a bounded array of 28-byte IDL records. Retain counts
- * only; the satellite list, signal values, and raw indication are discarded. */
-static inline bool sl_sv_info(const uint8_t *p, size_t n, uint32_t *total,
-    uint32_t *search, uint32_t *track) {
-    size_t size; const uint8_t *v = sl_field(p, n, 1, &size);
-    if (!v || size != 1 || v[0] > 1) return false;
-    v = sl_field(p, n, 0x10, &size);
-    *total = *search = *track = 0;
-    if (!v) return true;
-    if (size < 1) return false;
-    uint32_t count = v[0];
-    if (size != 1u + (size_t)count * 28u) return false;
-    *total = count; v++;
-    for (uint32_t i = 0; i < count; i++, v += 28) {
-        uint32_t valid = sl_r32(v), state = sl_r32(v + 11);
-        if (valid & 8u) {
-            if (state > 2) return false;
-            if (state == 1) sl_inc(search);
-            if (state == 2) sl_inc(track);
+struct sl_sv_counts { uint32_t total, search, track, unknown; };
+/* Qualcomm's LOC v02 IDL uses 1=idle, 2=search, 3=track. The optional
+ * expanded list wraps each 28-byte entry and adds one frequency byte. */
+static inline bool sl_sv_list(const uint8_t *v, size_t size, size_t stride, struct sl_sv_counts *s) {
+    if (size < 1 || size != 1u + (size_t)v[0] * stride) return false;
+    *s = (struct sl_sv_counts){ .total = v[0] };
+    v++;
+    for (uint32_t i = 0; i < s->total; i++, v += stride) {
+        if (!(sl_r32(v) & 8u)) continue;
+        switch (sl_r32(v + 11)) {
+        case 1: break;
+        case 2: s->search++; break;
+        case 3: s->track++; break;
+        default: s->unknown++; break;
         }
     }
     return true;
+}
+static inline enum sl_bad_reason sl_sv_info(struct sl_client *c, const uint8_t *p, size_t n) {
+    size_t size; const uint8_t *v = sl_field(p, n, 1, &size);
+    if (!v || size != 1 || v[0] > 1) return SL_BAD_SV_ALTITUDE;
+    struct sl_sv_counts s = {0};
+    v = sl_field(p, n, 0x10, &size);
+    if (v && !sl_sv_list(v, size, 28, &s)) return SL_BAD_SV_LEGACY_SIZE;
+    v = sl_field(p, n, 0x11, &size);
+    if (v && !sl_sv_list(v, size, 29, &s)) return SL_BAD_SV_EXPANDED_SIZE;
+    /* The two lists can describe the same observations. Use the expanded
+     * view if supplied, and retain counts only, never IDs or signal data. */
+    if (v) sl_inc(&c->sv_expanded_indications);
+    sl_inc(&c->sv_indications);
+    c->sv_total = s.total; c->sv_search = s.search; c->sv_track = s.track;
+    uint32_t room = UINT32_MAX - c->sv_unknown_status;
+    c->sv_unknown_status += s.unknown < room ? s.unknown : room;
+    return SL_BAD_NONE;
 }
 static inline bool sl_receive(struct sl_client *c, uint32_t node, uint32_t port,
     const void *data, size_t length, uint64_t now) {
     const uint8_t *p = data;
     c->last_rx_diagnostic = false;
     if (!sl_busy(c) || !c->endpoint || node != c->node || port != c->port) {
-        sl_reject(c, 1, node, port, p, length); c->ignored++; return false;
+        sl_reject(c, SL_REJECT_SOURCE, node, port, p, length); c->ignored++; return false;
     }
     if (c->state == SL_STOP_READY || c->state == SL_STOP_WAIT) {
         if (now >= c->phase_ms) {
             c->stop_error = SL_TIMEOUT; c->state = SL_FAILED;
-            sl_reject(c, 2, node, port, p, length); return false;
+            sl_reject(c, SL_REJECT_DEADLINE, node, port, p, length); return false;
         }
     } else if (now >= c->deadline_ms || (c->state != SL_RUNNING && now >= c->phase_ms)) {
-        sl_end(c, SL_TIMEOUT, now); sl_reject(c, 2, node, port, p, length); c->ignored++; return false;
+        sl_end(c, SL_TIMEOUT, now); sl_reject(c, SL_REJECT_DEADLINE, node, port, p, length); c->ignored++; return false;
     }
-    if (!p || length < 7 || length > SL_MAX_PACKET || sl_r16(p + 5) != length - 7) {
-        c->malformed++; sl_reject(c, 3, node, port, p, length); return false;
-    }
+    if (!p || length < 7)
+        return sl_bad_packet(c, SL_BAD_FRAME, node, port, p, length);
     uint16_t txn = sl_r16(p + 1), msg = sl_r16(p + 3);
+    const bool sv = p[0] == 4 && msg == 0x25;
+    /* SV data never enters the snapshot, which retains its smaller v1 bound. */
+    if (length > (sv ? SL_MAX_SV_PACKET : SL_MAX_PACKET) || sl_r16(p + 5) != length - 7)
+        return sl_bad_packet(c, SL_BAD_FRAME, node, port, p, length);
     if (p[0] == 2) {
         if ((c->state != SL_REGISTER_WAIT && c->state != SL_START_WAIT && c->state != SL_STOP_WAIT) ||
             txn != c->txn || msg != c->message) {
-            sl_reject(c, 4, node, port, p, length); c->ignored++; return false;
+            sl_reject(c, SL_REJECT_OTHER, node, port, p, length); c->ignored++; return false;
         }
         size_t size; const uint8_t *result;
-        if (!sl_tlvs(p + 7, length - 7) || !(result = sl_field(p + 7, length - 7, 2, &size)) || size != 4 ||
-            sl_r16(result) > 1 || (!sl_r16(result) && sl_r16(result + 2))) {
-            c->malformed++; sl_reject(c, 3, node, port, p, length); return false;
-        }
+        if (!sl_tlvs(p + 7, length - 7))
+            return sl_bad_packet(c, SL_BAD_RESPONSE_TLVS, node, port, p, length);
+        result = sl_field(p + 7, length - 7, 2, &size);
+        if (!result || size != 4 || sl_r16(result) > 1 || (!sl_r16(result) && sl_r16(result + 2)))
+            return sl_bad_packet(c, SL_BAD_RESPONSE_RESULT, node, port, p, length);
         uint16_t error = sl_r16(result + 2);
         if (sl_r16(result)) {
             if (c->state == SL_STOP_WAIT) { c->stop_error = error ? error : 1; c->state = SL_FAILED; }
@@ -208,36 +259,31 @@ static inline bool sl_receive(struct sl_client *c, uint32_t node, uint32_t port,
         } else { c->stop_acked = true; c->state = sl_good(c->outcome) ? SL_DONE : SL_FAILED; }
         return true;
     }
-    if (p[0] == 4 && (msg == 0x25 || msg == 0x2b) &&
+    if ((sv || (p[0] == 4 && msg == 0x2b)) &&
         c->state >= SL_REGISTER_WAIT && c->state <= SL_RUNNING) {
-        if (!sl_tlvs(p + 7, length - 7)) {
-            c->malformed++; sl_reject(c, 3, node, port, p, length); return false;
-        }
+        if (!sl_tlvs(p + 7, length - 7))
+            return sl_bad_packet(c, sv ? SL_BAD_SV_TLVS : SL_BAD_ENGINE_TLVS, node, port, p, length);
         size_t size; const uint8_t *v;
         if (msg == 0x2b) {
             v = sl_field(p + 7, length - 7, 1, &size);
-            if (!v || size != 4 || (sl_r32(v) != 1 && sl_r32(v) != 2)) {
-                c->malformed++; sl_reject(c, 3, node, port, p, length); return false;
-            }
+            if (!v || size != 4 || (sl_r32(v) != 1 && sl_r32(v) != 2))
+                return sl_bad_packet(c, SL_BAD_ENGINE_STATE, node, port, p, length);
             c->engine_state = sl_r32(v); sl_inc(&c->engine_indications);
         } else {
-            uint32_t total, search, track;
-            if (!sl_sv_info(p + 7, length - 7, &total, &search, &track)) {
-                c->malformed++; sl_reject(c, 3, node, port, p, length); return false;
-            }
-            c->sv_total = total; c->sv_search = search; c->sv_track = track;
-            sl_inc(&c->sv_indications);
+            enum sl_bad_reason reason = sl_sv_info(c, p + 7, length - 7);
+            if (reason != SL_BAD_NONE) return sl_bad_packet(c, reason, node, port, p, length);
         }
         c->last_rx_diagnostic = true; return true;
     }
     if (p[0] != 4 || msg != 0x24 || !c->start_sent ||
         (c->state != SL_START_WAIT && c->state != SL_RUNNING)) {
-        sl_reject(c, 4, node, port, p, length); c->ignored++; return false;
+        sl_reject(c, SL_REJECT_OTHER, node, port, p, length); c->ignored++; return false;
     }
-    if (c->report_final) { sl_reject(c, 4, node, port, p, length); c->ignored++; return false; }
-    if (!sl_tlvs(p + 7, length - 7) || !sl_position(c, p + 7, length - 7)) {
-        c->malformed++; sl_reject(c, 3, node, port, p, length); return false;
-    }
+    if (c->report_final) { sl_reject(c, SL_REJECT_OTHER, node, port, p, length); c->ignored++; return false; }
+    if (!sl_tlvs(p + 7, length - 7))
+        return sl_bad_packet(c, SL_BAD_POSITION_TLVS, node, port, p, length);
+    enum sl_bad_reason reason = sl_position(c, p + 7, length - 7);
+    if (reason != SL_BAD_NONE) return sl_bad_packet(c, reason, node, port, p, length);
     /* Intermediate reports cannot prove a fix. Count them outside the evidence
      * ring so a long satellite search cannot overwrite the Start response. */
     if (c->session_status == 1) {

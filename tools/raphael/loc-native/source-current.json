@@ -30,8 +30,8 @@
     },
     {
       "name": "test_sysctl_contract.py",
-      "bytes": 1464,
-      "sha256": "80492cb5b5324c7f1b9fa8aee2fca660e334567595ff3e1370a745076d870a81"
+      "bytes": 1640,
+      "sha256": "8db524305a2a02588487578f7468171d2640ed31c6cd65bc7eb997e65dea6bcd"
     }
   ]
 }

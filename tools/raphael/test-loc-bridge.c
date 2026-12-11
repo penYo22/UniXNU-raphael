@@ -33,15 +33,40 @@ static size_t engine(uint8_t *p, uint32_t state) {
     p[0] = 4; sl_w16(p + 1, 0); sl_w16(p + 3, 0x2b); sl_w16(p + 5, 7);
     p[7] = 1; sl_w16(p + 8, 4); sl_w32(p + 10, state); return 14;
 }
-static size_t satellites(uint8_t *p) {
-    uint8_t list[1 + 3 * 28] = {3}, altitude = 0;
-    for (unsigned i = 0; i < 3; i++) {
-        sl_w32(list + 1 + i * 28, i == 2 ? 0 : 8);
-        sl_w32(list + 1 + i * 28 + 11, i == 0 ? 1 : i == 1 ? 2 : UINT32_MAX);
-    }
+static size_t satellites(uint8_t *p, bool legacy, bool expanded) {
+    uint8_t list[1 + 4 * 28] = {4}, extra[1 + 3 * 29] = {3}, altitude = 0;
+    /* Qualcomm wire statuses: idle, searching, tracking, invalid tracking. */
+    list[1] = list[29] = list[57] = 8;
+    list[12] = 1; list[40] = 2; list[68] = list[96] = 3;
+    /* Expanded entries wrap the old record plus one frequency byte. Two
+     * tracked satellites and an unknown enum must still count as a list. */
+    extra[1] = extra[30] = extra[59] = 8;
+    extra[12] = extra[41] = 3; extra[29] = 0xf9; extra[58] = 6;
     size_t n = 7;
-    n += field(p + n, 1, &altitude, 1); n += field(p + n, 0x10, list, sizeof(list));
+    n += field(p + n, 1, &altitude, 1);
+    if (legacy) n += field(p + n, 0x10, list, sizeof(list));
+    if (expanded) n += field(p + n, 0x11, extra, sizeof(extra));
     p[0] = 4; sl_w16(p + 1, 0); sl_w16(p + 3, 0x25); sl_w16(p + 5, (uint16_t)(n - 7)); return n;
+}
+static void large_satellites(uint8_t p[9483]) {
+    /* Maximum Qualcomm IDL payload: altitude plus legacy, expanded, signal
+     * type and RF loss arrays. Only the last expanded entry is tracking. */
+    static const struct { uint8_t tag, count; uint16_t width; } lists[] = {
+        { 0x10, 80, 28 }, { 0x11, 176, 29 }, { 0x12, 176, 8 }, { 0x13, 176, 4 },
+    };
+    memset(p, 0, 9483);
+    p[0] = 4; p[3] = 0x25; p[7] = 1; p[8] = 1;
+    size_t n = 11;
+    for (unsigned i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
+        size_t bytes = 1u + lists[i].count * lists[i].width;
+        p[n] = lists[i].tag; sl_w16(p + n + 1, (uint16_t)bytes); p[n + 3] = lists[i].count;
+        if (lists[i].tag == 0x11) {
+            size_t last = n + 4 + (lists[i].count - 1u) * lists[i].width;
+            p[last] = 8; p[last + 11] = 3;
+        }
+        n += 3 + bytes;
+    }
+    CHECK(n == 9483); sl_w16(p + 5, (uint16_t)(n - 7));
 }
 static void begin_running(struct sl_client *c) {
     uint8_t p[128]; struct sl_action a;
@@ -106,11 +131,13 @@ static void protocol_tests(void) {
     begin_running(&c); sl_stop(&c, 10); sl_send_failed(&c, EIO, 11); CHECK(c.stop_error == EIO && c.state == SL_FAILED); tests++;
     for (unsigned i = 0; i < 4; i++) {
         begin_running(&c); sl_stop(&c, 10); a = send_action(&c, 11); n = ack(p, &a, 0, 0);
-        if (i == 0) p[8] = 3; /* result has the wrong width */
+        if (i == 0) { p[8] = 3; n--; sl_w16(p + 5, (uint16_t)(n - 7)); } /* result has the wrong width */
         if (i == 1) { memcpy(p + n, p + 7, 7); n += 7; sl_w16(p + 5, (uint16_t)(n - 7)); }
         if (i == 2) sl_w16(p + 12, 2); /* SUCCESS with nonzero error */
         if (i == 3) sl_w16(p + 10, 2); /* invalid result enum */
         CHECK(!sl_receive(&c, 0, 75, p, n, 12)); CHECK(c.malformed == 1 && c.state == SL_STOP_WAIT);
+        CHECK(c.bad_by_type[SL_BAD_RESPONSE] == 1);
+        CHECK(c.bad_last_reason == (i == 1 ? SL_BAD_RESPONSE_TLVS : SL_BAD_RESPONSE_RESULT));
     } tests++;
     begin_running(&c); c.state = SL_START_WAIT; c.start_accepted = false;
     a = (struct sl_action){ .txn = c.txn, .message = 0x22 }; n = ack(p, &a, 0, 0);
@@ -136,20 +163,37 @@ static void diagnostic_tests(void) {
     CHECK(sl_receive(&c, 0, 75, p, engine(p, 1), 10));
     CHECK(c.engine_indications == 1 && c.engine_state == 1 && c.last_rx_diagnostic);
     CHECK(c.state == SL_RUNNING && !c.satellite && !c.report_final);
-    n = satellites(p); CHECK(sl_receive(&c, 0, 75, p, n, 11));
-    CHECK(c.sv_indications == 1 && c.sv_total == 3 && c.sv_search == 1 && c.sv_track == 1);
+    n = satellites(p, true, false); CHECK(sl_receive(&c, 0, 75, p, n, 11));
+    CHECK(c.sv_indications == 1 && c.sv_total == 4 && c.sv_search == 1 && c.sv_track == 1);
+    CHECK(c.last_rx_diagnostic && !c.report_final && !c.satellite);
     CHECK(!sl_receive(&c, 1, 75, p, n, 12));
     CHECK(c.sv_indications == 1 && c.reject_source == 1 && c.reject_last_message == 0x25);
     CHECK(c.reject_last_node == 1 && c.reject_last_length == n);
     CHECK(!sl_receive(&c, 0, 75, p, engine(p, 3), 13));
     CHECK(c.engine_indications == 1 && c.reject_malformed == 1 && c.engine_state == 1);
-    n = satellites(p); p[14] = 4; /* list count no longer matches TLV width */
+    n = satellites(p, true, false); p[14] = 5; /* legacy count no longer matches wire width */
     CHECK(!sl_receive(&c, 0, 75, p, n, 14));
-    CHECK(c.sv_indications == 1 && c.reject_malformed == 2);
+    CHECK(c.sv_indications == 1 && c.reject_malformed == 2 && c.sv_track == 1);
+    CHECK(c.bad_by_type[SL_BAD_ENGINE] == 1 && c.bad_by_reason[SL_BAD_ENGINE_STATE] == 1);
+    CHECK(c.bad_by_type[SL_BAD_SV] == 1 && c.bad_by_reason[SL_BAD_SV_LEGACY_SIZE] == 1);
+    n = satellites(p, false, true);
+    CHECK(sl_receive(&c, 0, 75, p, n, 14));
+    CHECK(c.sv_expanded_indications == 1 && c.sv_total == 3 && c.sv_search == 0 &&
+        c.sv_track == 2 && c.sv_unknown_status == 1);
+    p[14] = 4;
+    CHECK(!sl_receive(&c, 0, 75, p, n, 14));
+    CHECK(c.bad_last_reason == SL_BAD_SV_EXPANDED_SIZE && c.sv_unknown_status == 1);
+    n = satellites(p, true, true);
+    CHECK(sl_receive(&c, 0, 75, p, n, 14));
+    CHECK(c.sv_expanded_indications == 2 && c.sv_total == 3 && c.sv_track == 2 && c.sv_unknown_status == 2);
+    n = satellites(p, false, false);
+    CHECK(sl_receive(&c, 0, 75, p, n, 14));
+    CHECK(c.sv_total == 0 && c.sv_search == 0 && c.sv_track == 0 && c.sv_unknown_status == 2);
     for (unsigned i = 0; i < 6; i++) {
         memset(p, 0xff, sizeof(p));
         CHECK(!sl_receive(&c, 0, 75, i ? p : NULL, i, 14));
         CHECK(c.reject_last_reason == SL_REJECT_MALFORMED && c.reject_last_length == i);
+        CHECK(c.bad_last_reason == SL_BAD_FRAME && c.bad_by_reason[SL_BAD_FRAME] == i + 1);
     }
     c.engine_indications = UINT32_MAX;
     CHECK(sl_receive(&c, 0, 75, p, engine(p, 2), 14));
@@ -157,10 +201,15 @@ static void diagnostic_tests(void) {
     n = position(p, c.session, 1, 0, 0, 8, 0);
     CHECK(sl_receive(&c, 0, 75, p, n, 15));
     CHECK(c.last_rx_diagnostic && c.intermediate_indications == 1 && !c.report_final);
+    n = position(p, (uint8_t)(c.session + 1), 0, 0, 0, 8, 1);
+    CHECK(!sl_receive(&c, 0, 75, p, n, 15));
+    CHECK(c.bad_by_type[SL_BAD_POSITION] == 1 && c.bad_last_reason == SL_BAD_POSITION_SESSION);
+    CHECK(!c.report_final && c.session_status == 1);
     n = position(p, c.session, 0, 0, 0, 8, 1);
     CHECK(sl_receive(&c, 0, 75, p, n, 16)); CHECK(!c.last_rx_diagnostic && c.report_final);
     sl_begin(&c, 20, 30);
     CHECK(!c.engine_indications && !c.sv_indications && !c.reject_source && !c.intermediate_indications);
+    CHECK(!c.sv_unknown_status && !c.sv_expanded_indications && c.bad_last_reason == SL_BAD_NONE);
     tests++;
 }
 
@@ -202,7 +251,10 @@ static void inject_ack(uint16_t result, uint16_t error) {
 static void wrapper_tests(void) {
     uint8_t raw[SL_SNAPSHOT_MAX], p[128]; struct sysctl_req req = { 0 };
     CHECK(control(1) == ENXIO); CHECK(control(-1) == EINVAL && control(301) == EINVAL);
-    mock_root = false; CHECK(control(1) == EPERM); CHECK(loc_packets_sysctl(NULL, NULL, 0, &req) == EPERM); mock_root = true;
+    mock_root = false; CHECK(control(1) == EPERM); CHECK(loc_packets_sysctl(NULL, NULL, 0, &req) == EPERM);
+    CHECK(loc_diag_sysctl(NULL, NULL, 0, &req) == EPERM); mock_root = true;
+    req.newptr = p; CHECK(loc_diag_sysctl(NULL, NULL, 0, &req) == EPERM); req.newptr = NULL;
+    CHECK(loc_diag_sysctl(NULL, NULL, 0, &req) == 0 && req.oldidx != 0); req.oldidx = 0;
     CHECK(loc_control_sysctl(NULL, NULL, 0, &req) == 0 && req.oldidx == sizeof(int)); tests++;
     hakios_loc_configure(&transport); for (unsigned i = 0; i < 100; i++) hakios_loc_poll();
     CHECK(opens == 0 && sends == 0); CHECK(control(30) == 0 && control(1) == EBUSY); hakios_loc_poll();
@@ -212,9 +264,13 @@ static void wrapper_tests(void) {
     hakios_loc_poll(); CHECK(loc_client.state == SL_START_WAIT); inject_ack(0, 0);
     for (unsigned i = 0; i < 200; i++) {
         saved_receive(saved_context, 0, 91, p, engine(p, i % 2 + 1));
-        size_t sv_length = satellites(p); saved_receive(saved_context, 0, 91, p, sv_length);
+        size_t sv_length = satellites(p, true, false); saved_receive(saved_context, 0, 91, p, sv_length);
     }
     CHECK(loc_count == 2 && loc_dropped == 0 && loc_client.engine_indications == 200 && loc_client.sv_indications == 200);
+    uint8_t wide[9483]; large_satellites(wide);
+    saved_receive(saved_context, 0, 91, wide, sizeof(wide));
+    CHECK(loc_count == 2 && loc_dropped == 0 && !loc_client.malformed && !loc_client.satellite);
+    CHECK(loc_client.sv_total == 176 && loc_client.sv_track == 1 && loc_client.sv_expanded_indications == 1);
     char status_output[2048]; struct ln_status parsed_status;
     req = (struct sysctl_req){ .oldptr = status_output, .oldlen = sizeof(status_output) };
     CHECK(loc_status_sysctl(NULL, NULL, 0, &req) == 0);
@@ -227,9 +283,20 @@ static void wrapper_tests(void) {
     CHECK(loc_status_sysctl(NULL, NULL, 0, &req) == 0);
     CHECK(ln_parse_status(status_output, req.oldidx, &parsed_status) == 0);
     CHECK(parsed_status.reject_last_flag == 255 && parsed_status.reject_last_reason == 3 && loc_count == 2);
+    size_t bad = satellites(p, true, false); p[14] = 5; sl_w16(p + 1, 17);
+    saved_receive(saved_context, 0, 91, p, bad);
     size_t n = position(p, loc_client.session, 0, 0, 0, 8, 1); saved_receive(saved_context, 0, 91, p, n);
     hakios_loc_poll(); CHECK(loc_client.state == SL_STOP_WAIT); inject_ack(0, 0); hakios_loc_poll();
     CHECK(loc_client.state == SL_DONE && loc_client.outcome == SL_GNSS && closes == 1 && !loc_work); tests++;
+    /* An indication queued behind Stop must not replace the last bad header. */
+    saved_receive(saved_context, 0, 91, p, n);
+    CHECK(loc_client.reject_last_message == 0x24 && loc_client.reject_last_reason == SL_REJECT_SOURCE);
+    req = (struct sysctl_req){ .oldptr = status_output, .oldlen = sizeof(status_output) };
+    CHECK(loc_diag_sysctl(NULL, NULL, 0, &req) == 0);
+    CHECK(strstr(status_output, "format=1 generation=1 malformed=2 "));
+    CHECK(strstr(status_output, "bad_sv=1 ") && strstr(status_output, "bad_other=1 "));
+    CHECK(strstr(status_output, "bad_frame=1 ") && strstr(status_output, "bad_sv_legacy_size=1 "));
+    CHECK(strstr(status_output, "last_bad_transaction=17 last_bad_message=37 last_bad_length=127\n"));
     req = (struct sysctl_req){ 0 }; CHECK(loc_packets_sysctl(NULL, NULL, 0, &req) == 0 && req.oldidx == SL_SNAPSHOT_MAX);
     req = (struct sysctl_req){ .oldptr = raw, .oldlen = sizeof(raw) };
     CHECK(loc_packets_sysctl(NULL, NULL, 0, &req) == 0); CHECK(sl_r32(raw) == SL_SNAPSHOT_MAGIC);

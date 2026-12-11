@@ -16,12 +16,14 @@ registered = {
     for name in re.findall(r"SYSCTL_PROC\(_kern,\s*OID_AUTO,\s*(sweet_loc_\w+)\s*,", kernel)
 }
 expected = {"kern.sweet_loc_status", "kern.sweet_loc_packets", "kern.sweet_loc_control"}
-assert registered == expected, ("kernel ABI changed; review required", registered)
+assert registered == expected | {"kern.sweet_loc_diag"}, ("kernel ABI changed; review required", registered)
+assert re.search(r"SYSCTL_PROC\(_kern, OID_AUTO, sweet_loc_diag,\s*"
+                 r"CTLTYPE_STRING \| CTLFLAG_RD \| CTLFLAG_LOCKED, 0, 0, loc_diag_sysctl,", kernel)
 literals = re.findall(r'"(kern\.sweet_loc_[a-z_]+)"', glue)
-assert len(literals) == 3 and set(literals) == registered, ("Darwin sysctl names drifted", literals, registered)
+assert len(literals) == 3 and set(literals) == expected, ("Darwin sysctl names drifted", literals, expected)
 for function, name in (("status_read", "kern.sweet_loc_status"),
                        ("snapshot_read", "kern.sweet_loc_packets"),
                        ("control_write", "kern.sweet_loc_control")):
     body = re.search(r"static int " + function + r"\([^\n]+\)\s*\{(.*?)\n\}", glue, re.S)
     assert body and body.group(1).count('"' + name + '"') == 1, (function, name)
-print("loc-native sysctl static guard: 3 exact registered names and callback mappings passed (not Darwin compilation)")
+print("loc-native sysctl static guard: 3 native mappings and read-only diagnostics registration passed")

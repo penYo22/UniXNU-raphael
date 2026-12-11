@@ -35,7 +35,8 @@ static void loc_clear_records(void) {
 static void loc_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length) {
     uint64_t now = loc_now_ms();
     lck_mtx_lock(&loc_lock);
-    if (sl_receive(&loc_client, node, port, data, length, now) && !loc_client.last_rx_diagnostic) {
+    if (sl_receive(&loc_client, node, port, data, length, now) &&
+        !loc_client.last_rx_diagnostic && length <= SL_MAX_PACKET) {
         struct loc_record *r = &loc_records[loc_head];
         if (++loc_sequence == 0) ++loc_sequence;
         r->sequence = loc_sequence; r->generation = loc_client.generation;
@@ -160,6 +161,37 @@ static int loc_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *ar
 SYSCTL_PROC(_kern, OID_AUTO, sweet_loc_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, loc_status_sysctl, "A",
     "Root-only LOC state; a service announcement or accepted Start is not a GNSS fix");
+static int loc_diag_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req) {
+    char text[1024]; size_t length;
+    if (!kauth_cred_issuser(kauth_cred_get()) || req->newptr != USER_ADDR_NULL) return EPERM;
+    lck_mtx_lock(&loc_lock);
+    const uint32_t *type = loc_client.bad_by_type, *why = loc_client.bad_by_reason;
+    length = (size_t)snprintf(text, sizeof(text),
+        "format=1 generation=%u malformed=%u sv_expanded_indications=%u sv_unknown_status=%u "
+        "bad_response=%u bad_position=%u bad_sv=%u bad_engine=%u bad_other=%u "
+        "bad_frame=%u bad_response_tlvs=%u bad_response_result=%u "
+        "bad_position_tlvs=%u bad_position_fields=%u bad_position_session=%u "
+        "bad_position_coordinates=%u bad_position_accuracy=%u "
+        "bad_sv_tlvs=%u bad_sv_altitude=%u bad_sv_legacy_size=%u bad_sv_expanded_size=%u "
+        "bad_engine_tlvs=%u bad_engine_state=%u last_bad_reason=%u last_bad_flag=%u "
+        "last_bad_transaction=%u last_bad_message=%u last_bad_length=%u\n",
+        loc_client.generation, loc_client.malformed, loc_client.sv_expanded_indications, loc_client.sv_unknown_status,
+        type[SL_BAD_RESPONSE], type[SL_BAD_POSITION], type[SL_BAD_SV], type[SL_BAD_ENGINE], type[SL_BAD_OTHER],
+        why[SL_BAD_FRAME], why[SL_BAD_RESPONSE_TLVS], why[SL_BAD_RESPONSE_RESULT],
+        why[SL_BAD_POSITION_TLVS], why[SL_BAD_POSITION_FIELDS], why[SL_BAD_POSITION_SESSION],
+        why[SL_BAD_POSITION_COORDINATES], why[SL_BAD_POSITION_ACCURACY],
+        why[SL_BAD_SV_TLVS], why[SL_BAD_SV_ALTITUDE], why[SL_BAD_SV_LEGACY_SIZE], why[SL_BAD_SV_EXPANDED_SIZE],
+        why[SL_BAD_ENGINE_TLVS], why[SL_BAD_ENGINE_STATE], (unsigned)loc_client.bad_last_reason,
+        (unsigned)loc_client.bad_last_flag, (unsigned)loc_client.bad_last_transaction,
+        (unsigned)loc_client.bad_last_message, loc_client.bad_last_length);
+    lck_mtx_unlock(&loc_lock);
+    if (length >= sizeof(text)) return EOVERFLOW;
+    return SYSCTL_OUT(req, text, length + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_loc_diag,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, loc_diag_sysctl, "A",
+    "Root-only LOC parse diagnostics and rejected headers; contains no location payload");
 static int loc_packets_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req) {
     uint8_t *buffer; size_t length = SL_SNAPSHOT_HEADER; int error;
