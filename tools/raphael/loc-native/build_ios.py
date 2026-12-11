@@ -101,10 +101,12 @@ def main():
 
     try:
         need(sys.platform == 'darwin', 'Real macOS + installed iPhoneOS SDK required')
-        origin = json.loads((HERE / 'source-provenance.json').read_text(encoding='utf-8-sig'))
-        for row in origin['copied']:
+        origin = json.loads((HERE / 'source-current.json').read_text(encoding='utf-8'))
+        need(sha((HERE / 'source-provenance.json').read_bytes()) == origin['original_provenance_sha256'],
+             'Historical source provenance changed')
+        for row in origin['sources']:
             need(report['sources'][row['name']] == {'bytes': row['bytes'], 'sha256': row['sha256']},
-                 'Preserved source changed: ' + row['name'])
+                 'Reviewed LOC source changed: ' + row['name'])
         sdk, _ = run('sdk-path', ['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'])
         sdk = sdk.strip()
         need(Path(sdk).is_dir(), 'Actual iPhoneOS SDK directory missing')

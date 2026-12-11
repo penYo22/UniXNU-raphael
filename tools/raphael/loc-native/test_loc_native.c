@@ -39,10 +39,19 @@ static size_t status_text(char *p, size_t capacity, const struct ln_status *s) {
     int n = snprintf(p, capacity,
         "format=%u configured=%u ready=%u pending=%u state=%u outcome=%u generation=%u "
         "session=%u endpoint_known=%u node=%u port=%u start_accepted=%u gnss_fix=%u stop_acked=%u "
-        "session_status=%u send_error=%u qmi_error=%u stop_error=%u malformed=%u ignored=%u records=%u dropped=%u\n",
+        "session_status=%u send_error=%u qmi_error=%u stop_error=%u malformed=%u ignored=%u records=%u dropped=%u "
+        "engine_indications=%u engine_state=%u sv_indications=%u sv_total=%u sv_search=%u sv_track=%u intermediate_indications=%u "
+        "reject_source=%u reject_deadline=%u reject_malformed=%u reject_other=%u "
+        "reject_last_reason=%u reject_last_flag=%u reject_last_transaction=%u reject_last_message=%u "
+        "reject_last_length=%u reject_last_node=%u reject_last_port=%u\n",
         s->format, s->configured, s->ready, s->pending, s->state, s->outcome, s->generation,
         s->session, s->endpoint_known, s->node, s->port, s->start_accepted, s->gnss_fix, s->stop_acked,
-        s->session_status, s->send_error, s->qmi_error, s->stop_error, s->malformed, s->ignored, s->records, s->dropped);
+        s->session_status, s->send_error, s->qmi_error, s->stop_error, s->malformed, s->ignored, s->records, s->dropped,
+        s->engine_indications, s->engine_state, s->sv_indications, s->sv_total, s->sv_search, s->sv_track,
+        s->intermediate_indications,
+        s->reject_source, s->reject_deadline, s->reject_malformed, s->reject_other,
+        s->reject_last_reason, s->reject_last_flag, s->reject_last_transaction, s->reject_last_message,
+        s->reject_last_length, s->reject_last_node, s->reject_last_port);
     CHECK(n > 0 && (size_t)n < capacity); return (size_t)n;
 }
 enum mode { NORMAL, EARLY, NO_START, NO_STOP, FOREIGN, SNAP_GEN, DROPPED, FAIL_ACK,
@@ -95,7 +104,7 @@ static unsigned visible_count(const struct mock *m) {
 static int mock_status(void *opaque, void *out, size_t capacity, size_t *length) {
     struct mock *m = opaque; m->reads++;
     if (m->active && (m->mode == READ_FAIL || (m->mode == FINAL_READ_FAIL && m->reads >= 5))) return EIO;
-    struct ln_status s = { .format = 1, .configured = 1, .ready = 1,
+    struct ln_status s = { .format = 2, .configured = 1, .ready = 1,
         .generation = m->initial_generation, .session = (uint8_t)m->initial_generation };
     if (m->active) {
         s.generation = m->kernel.generation; s.session = m->kernel.session;
@@ -166,13 +175,13 @@ static struct ln_backend backend(struct mock *m, enum mode mode, uint32_t initia
     return b;
 }
 static void parser_tests(void) {
-    struct ln_status s = {.format=1, .configured=1, .ready=1}, parsed;
+    struct ln_status s = {.format=2, .configured=1, .ready=1}, parsed;
     char text[LN_MAX_STATUS]; size_t n = status_text(text, sizeof(text), &s);
     CHECK(!ln_parse_status(text, n, &parsed)); CHECK(parsed.ready == 1);
     CHECK(!ln_parse_status(text, n + 1, &parsed));
     char bad[LN_MAX_STATUS]; memcpy(bad, text, n); memcpy(bad + n, " ready=1", 8);
     CHECK(ln_parse_status(bad, n + 8, &parsed) == EINVAL); CHECK(!parsed.ready);
-    memcpy(bad, text, n); bad[7] = '2'; CHECK(ln_parse_status(bad, n, &parsed) == EINVAL);
+    memcpy(bad, text, n); bad[7] = '1'; CHECK(ln_parse_status(bad, n, &parsed) == EINVAL);
     CHECK(ln_parse_status(text, 0, &parsed) == EINVAL); CHECK(ln_parse_status(text, LN_MAX_STATUS + 1, &parsed) == EINVAL);
     CHECK(ln_parse_status("format=4294967296", 17, &parsed) == EINVAL);
     CHECK(ln_parse_status(text, n - 11, &parsed) == EINVAL);

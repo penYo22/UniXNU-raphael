@@ -30,7 +30,11 @@ STATE_DONE, STATE_FAILED = 9, 10
 OUTCOME_GNSS = 1
 STATUS_FIELDS = set(('format configured ready pending state outcome generation session '
                      'endpoint_known node port start_accepted gnss_fix stop_acked session_status '
-                     'send_error qmi_error stop_error malformed ignored records dropped').split())
+                     'send_error qmi_error stop_error malformed ignored records dropped '
+                     'engine_indications engine_state sv_indications sv_total sv_search sv_track intermediate_indications '
+                     'reject_source reject_deadline reject_malformed reject_other reject_last_reason '
+                     'reject_last_flag reject_last_transaction reject_last_message reject_last_length '
+                     'reject_last_node reject_last_port').split())
 
 
 def parse_status(data):
@@ -45,10 +49,13 @@ def parse_status(data):
         if number > 0xFFFFFFFF:
             raise ValueError('LOC status value overflow')
         fields[key] = number
-    if set(fields) != STATUS_FIELDS or fields['format'] != 1:
+    if set(fields) != STATUS_FIELDS or fields['format'] != 2:
         raise ValueError('unsupported or incomplete LOC status')
     if (fields['state'] > STATE_FAILED or fields['outcome'] > 9 or fields['session'] > 255 or
-            fields['pending'] > 2 or fields['records'] > MAX_RECORDS or
+            fields['pending'] > 2 or fields['records'] > MAX_RECORDS or fields['engine_state'] > 2 or
+            fields['reject_last_reason'] > 4 or fields['reject_last_flag'] > 255 or
+            fields['reject_last_transaction'] > 65535 or fields['reject_last_message'] > 65535 or
+            fields['sv_total'] > 255 or fields['sv_search'] + fields['sv_track'] > fields['sv_total'] or
             any(fields[k] > 1 for k in ('configured', 'ready', 'endpoint_known', 'start_accepted', 'gnss_fix', 'stop_acked'))):
         raise ValueError('invalid LOC status range')
     return fields

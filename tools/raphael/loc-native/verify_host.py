@@ -68,9 +68,12 @@ def main():
     try:
         run('sysctl-contract', [sys.executable, HERE / 'test_sysctl_contract.py'])
         run('ios-import-audit', [sys.executable, HERE / 'test_ios_imports.py'])
-        copied = json.loads((HERE / 'source-provenance.json').read_text(encoding='utf-8-sig'))['copied']
+        current = json.loads((HERE / 'source-current.json').read_text(encoding='utf-8'))
+        need(sha((HERE / 'source-provenance.json').read_bytes()) == current['original_provenance_sha256'],
+             'Historical source provenance changed')
+        copied = current['sources']
         for row in copied:
-            need(before[row['name']] == {'bytes': row['bytes'], 'sha256': row['sha256']}, 'Preserved source changed')
+            need(before[row['name']] == {'bytes': row['bytes'], 'sha256': row['sha256']}, 'Reviewed LOC source changed')
         for label, compiler, extra in (
             ('clang-sanitized', 'clang', ['-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']),
             ('gcc-optimized', 'cc', ['-O2']),

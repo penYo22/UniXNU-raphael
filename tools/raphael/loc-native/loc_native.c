@@ -24,13 +24,18 @@ static const struct status_field status_fields[] = {
     SF(generation), SF(session), SF(endpoint_known), SF(node), SF(port),
     SF(start_accepted), SF(gnss_fix), SF(stop_acked), SF(session_status),
     SF(send_error), SF(qmi_error), SF(stop_error), SF(malformed), SF(ignored),
-    SF(records), SF(dropped)
+    SF(records), SF(dropped), SF(engine_indications), SF(engine_state), SF(sv_indications),
+    SF(sv_total), SF(sv_search), SF(sv_track), SF(intermediate_indications), SF(reject_source), SF(reject_deadline),
+    SF(reject_malformed), SF(reject_other), SF(reject_last_reason), SF(reject_last_flag),
+    SF(reject_last_transaction), SF(reject_last_message), SF(reject_last_length),
+    SF(reject_last_node), SF(reject_last_port)
 };
 #undef SF
+_Static_assert(sizeof(status_fields) / sizeof(status_fields[0]) < 64, "LOC status bitmap capacity");
 int ln_parse_status(const void *data, size_t length, struct ln_status *out) {
     struct ln_status value = {0};
     const unsigned char *p = data;
-    uint32_t seen = 0;
+    uint64_t seen = 0;
     const size_t fields = sizeof(status_fields) / sizeof(status_fields[0]);
     if (!out) return EINVAL;
     memset(out, 0, sizeof(*out));
@@ -47,8 +52,8 @@ int ln_parse_status(const void *data, size_t length, struct ln_status *out) {
             if (strlen(status_fields[j].name) == key_length &&
                 !memcmp(p + start, status_fields[j].name, key_length)) { field = j; break; }
         }
-        if (field == fields || (seen & (UINT32_C(1) << field))) return EINVAL;
-        seen |= UINT32_C(1) << field;
+        if (field == fields || field >= 64 || (seen & (UINT64_C(1) << field))) return EINVAL;
+        seen |= UINT64_C(1) << field;
         i++;
         uint32_t number = 0;
         size_t digits = 0;
@@ -60,11 +65,16 @@ int ln_parse_status(const void *data, size_t length, struct ln_status *out) {
         if (!digits) return EINVAL;
         memcpy((uint8_t *)&value + status_fields[field].offset, &number, sizeof(number));
     }
-    if (seen != (UINT32_C(1) << fields) - 1 || value.format != 1 ||
+    if (seen != (UINT64_C(1) << fields) - 1 || value.format != 2 ||
         value.state > LN_FAILED || value.outcome > LN_POSITION_ERROR || value.pending > 2 ||
         value.session > 255 || value.records > LN_MAX_RECORDS || value.configured > 1 ||
         value.ready > 1 || value.endpoint_known > 1 || value.start_accepted > 1 ||
-        value.gnss_fix > 1 || value.stop_acked > 1 || (value.endpoint_known && !value.port) ||
+        value.gnss_fix > 1 || value.stop_acked > 1 || value.engine_state > 2 ||
+        value.reject_last_reason > 4 || value.reject_last_flag > 255 ||
+        value.reject_last_transaction > UINT16_MAX || value.reject_last_message > UINT16_MAX ||
+        value.sv_total > 255 || value.sv_search > value.sv_total ||
+        value.sv_track > value.sv_total - value.sv_search ||
+        (value.endpoint_known && !value.port) ||
         value.session != (uint8_t)value.generation) return EINVAL;
     *out = value;
     return 0;

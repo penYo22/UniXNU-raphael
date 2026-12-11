@@ -101,7 +101,7 @@ def snapshot(generation=1, sequence=1, raw=None, with_acks=False):
 
 def status(**values):
     result = dict.fromkeys(bridge.STATUS_FIELDS, 0)
-    result.update(format=1, configured=1, ready=1, generation=1, session=1, node=0, port=75)
+    result.update(format=2, configured=1, ready=1, generation=1, session=1, node=0, port=75)
     result.update(values)
     return result
 
@@ -125,6 +125,7 @@ class ProtocolTests(unittest.TestCase):
             subprocess.run([compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-DKERNEL',
                             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                             '-I', str(root), '-I', str(PATCHES), str(HERE / 'test-loc-bridge.c'),
+                            str(HERE / 'loc-native/loc_native.c'),
                             '-o', str(executable)], check=True)
             subprocess.run([str(executable)], check=True)
 
@@ -180,8 +181,8 @@ class SnapshotTests(unittest.TestCase):
 
     def test_status_strictness(self):
         valid = ' '.join(f'{k}={v}' for k, v in status().items())
-        self.assertEqual(bridge.parse_status(valid.encode() + b'\0')['format'], 1)
-        for bad in (valid + ' state=1', valid.replace('format=1', 'format=2'),
+        self.assertEqual(bridge.parse_status(valid.encode() + b'\0')['format'], 2)
+        for bad in (valid + ' state=1', valid.replace('format=2', 'format=1'),
                     valid.replace('ready=1', 'ready=2'), valid.replace('generation=1', 'generation=4294967296')):
             with self.assertRaises(ValueError):
                 bridge.parse_status(bad)

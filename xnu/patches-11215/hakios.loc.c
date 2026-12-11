@@ -35,7 +35,7 @@ static void loc_clear_records(void) {
 static void loc_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length) {
     uint64_t now = loc_now_ms();
     lck_mtx_lock(&loc_lock);
-    if (sl_receive(&loc_client, node, port, data, length, now)) {
+    if (sl_receive(&loc_client, node, port, data, length, now) && !loc_client.last_rx_diagnostic) {
         struct loc_record *r = &loc_records[loc_head];
         if (++loc_sequence == 0) ++loc_sequence;
         r->sequence = loc_sequence; r->generation = loc_client.generation;
@@ -126,14 +126,18 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_loc_control,
     "Root only: 0 stops; 1..300 starts one LOC session with that timeout in seconds; default off");
 static int loc_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req) {
-    char text[640]; size_t length;
+    char text[2048]; size_t length;
     if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
     if (req->newptr != USER_ADDR_NULL) return EPERM;
     lck_mtx_lock(&loc_lock);
     length = (size_t)snprintf(text, sizeof(text),
-        "format=1 configured=%u ready=%u pending=%u state=%u outcome=%u generation=%u session=%u "
+        "format=2 configured=%u ready=%u pending=%u state=%u outcome=%u generation=%u session=%u "
         "endpoint_known=%u node=%u port=%u start_accepted=%u gnss_fix=%u stop_acked=%u "
-        "session_status=%u send_error=%u qmi_error=%u stop_error=%u malformed=%u ignored=%u records=%u dropped=%u\n",
+        "session_status=%u send_error=%u qmi_error=%u stop_error=%u malformed=%u ignored=%u records=%u dropped=%u "
+        "engine_indications=%u engine_state=%u sv_indications=%u sv_total=%u sv_search=%u sv_track=%u intermediate_indications=%u "
+        "reject_source=%u reject_deadline=%u reject_malformed=%u reject_other=%u "
+        "reject_last_reason=%u reject_last_flag=%u reject_last_transaction=%u reject_last_message=%u "
+        "reject_last_length=%u reject_last_node=%u reject_last_port=%u\n",
         (unsigned)(loc_transport != NULL), (unsigned)__atomic_load_n(&loc_owner_ready, __ATOMIC_RELAXED),
         loc_command, (unsigned)loc_client.state, (unsigned)loc_client.outcome, loc_client.generation,
         (unsigned)loc_client.session, (unsigned)loc_client.endpoint, loc_client.node, loc_client.port,
@@ -142,7 +146,13 @@ static int loc_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *ar
             loc_client.start_accepted && loc_client.stop_acked && loc_client.satellite),
         (unsigned)loc_client.stop_acked, loc_client.session_status, loc_client.send_error,
         (unsigned)loc_client.qmi_error, loc_client.stop_error, loc_client.malformed, loc_client.ignored,
-        loc_count, loc_dropped);
+        loc_count, loc_dropped, loc_client.engine_indications, loc_client.engine_state,
+        loc_client.sv_indications, loc_client.sv_total, loc_client.sv_search, loc_client.sv_track,
+        loc_client.intermediate_indications,
+        loc_client.reject_source, loc_client.reject_deadline, loc_client.reject_malformed, loc_client.reject_other,
+        loc_client.reject_last_reason, loc_client.reject_last_flag, loc_client.reject_last_transaction,
+        loc_client.reject_last_message, loc_client.reject_last_length, loc_client.reject_last_node,
+        loc_client.reject_last_port);
     lck_mtx_unlock(&loc_lock);
     if (length >= sizeof(text)) return EOVERFLOW;
     return SYSCTL_OUT(req, text, length + 1);

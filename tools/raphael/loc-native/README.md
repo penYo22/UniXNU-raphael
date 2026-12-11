@@ -2,11 +2,16 @@
 
 This tool provides a real Darwin command-line path through the existing Raphael
 kernel `kern.sweet_loc_*` ABI. It does not implement GPSD, CoreLocation, an Apple
-listener, a background daemon or Weather delivery. The six preserved core/glue
-and test files were copied byte for byte from the protected old checkout;
+listener, a background daemon or Weather delivery. The original core/glue
+and test files were copied from the protected old checkout;
 [source-provenance.json](source-provenance.json) records their original absolute
-paths, byte sizes and SHA-256. Neither that original tree nor the kernel ABI was
-changed here. There is no broker in this slice.
+paths, byte sizes and SHA-256. That historical record remains unchanged.
+The current native parser requires LOC status format 2 with bounded engine,
+satellite and rejection diagnostics. `source-current.json` pins the reviewed
+current native files; both build paths verify it and the historical provenance.
+The original protected checkout is unchanged. SLOC snapshot version 1 and strict
+final-position/Start/Stop verification are retained. Deploy the matching kernel
+and native binary together; the v2 CLI rejects the older kernel's v1 status.
 
 ## Default read-only operation
 
@@ -38,7 +43,7 @@ The CLI accepts 1–300 seconds and only this explicit start mode. It checks the
 expected identities before any file/lock or control, opens the new result with
 `O_EXCL | O_NOFOLLOW` and mode 0600, verifies regular-file ownership/link count,
 then opens the preserved Darwin cooperative lock/backend. It invokes the
-unchanged `ln_run_session_with_abort()` exactly once. The audited backend rejects
+`ln_run_session_with_abort()` exactly once. The audited backend rejects
 a second START attempt; it records control attempt counts and raw status/snapshot
 bytes in the private JSON without adding modem responses or coordinates.
 

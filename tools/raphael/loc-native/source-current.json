@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "purpose": "Reviewed LOC status v2 diagnostic support; original source-provenance.json is retained as historical origin",
+  "original_provenance_sha256": "acdab56ef5047bd30a8d8137945b4903fcf57afa50852c95de82edcbbeedebf9",
+  "sources": [
+    {
+      "name": "loc_native.c",
+      "bytes": 19300,
+      "sha256": "396c4dceee79cdd389bb2d3387c69935f810157a9479fef83efe709d28f23115"
+    },
+    {
+      "name": "loc_native.h",
+      "bytes": 5331,
+      "sha256": "4972a88706226c654a66baf2fe77fe54b38d3c6f6592c0af5abdd34ed535947f"
+    },
+    {
+      "name": "loc_darwin.c",
+      "bytes": 3727,
+      "sha256": "e15b8bd14a09897fe916a36001374f2e33b30268796b8b5b238d547ba74da757"
+    },
+    {
+      "name": "loc_darwin.h",
+      "bytes": 819,
+      "sha256": "84ec10cdf124c985258a5e5a60964d11106dd94592bba196000332633d521380"
+    },
+    {
+      "name": "test_loc_native.c",
+      "bytes": 26775,
+      "sha256": "7fc7e28ca30ccc8be1874524f5a8bc009b226a4992b1ca2ba7ae0193de32fed7"
+    },
+    {
+      "name": "test_sysctl_contract.py",
+      "bytes": 1464,
+      "sha256": "80492cb5b5324c7f1b9fa8aee2fca660e334567595ff3e1370a745076d870a81"
+    }
+  ]
+}

@@ -21,7 +21,11 @@ struct ln_status {
     uint32_t format, configured, ready, pending, state, outcome, generation,
         session, endpoint_known, node, port, start_accepted, gnss_fix, stop_acked,
         session_status, send_error, qmi_error, stop_error, malformed, ignored,
-        records, dropped;
+        records, dropped, engine_indications, engine_state, sv_indications,
+        sv_total, sv_search, sv_track, intermediate_indications, reject_source, reject_deadline,
+        reject_malformed, reject_other, reject_last_reason, reject_last_flag,
+        reject_last_transaction, reject_last_message, reject_last_length,
+        reject_last_node, reject_last_port;
 };
 struct ln_position {
     bool valid, has_uncertainty, has_utc, satellite_used;

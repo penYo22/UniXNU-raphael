@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "hakios.loc.c"
+#include "loc-native/loc_native.h"
 
 static unsigned tests;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
@@ -28,14 +29,28 @@ static size_t position(uint8_t *p, uint8_t session, uint32_t status, double lat,
     n += field(p + n, 0x12, &accuracy, 4); sl_w32(v, technology); n += field(p + n, 0x23, v, 4);
     p[0] = 4; sl_w16(p + 1, 0); sl_w16(p + 3, 0x24); sl_w16(p + 5, (uint16_t)(n - 7)); return n;
 }
+static size_t engine(uint8_t *p, uint32_t state) {
+    p[0] = 4; sl_w16(p + 1, 0); sl_w16(p + 3, 0x2b); sl_w16(p + 5, 7);
+    p[7] = 1; sl_w16(p + 8, 4); sl_w32(p + 10, state); return 14;
+}
+static size_t satellites(uint8_t *p) {
+    uint8_t list[1 + 3 * 28] = {3}, altitude = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        sl_w32(list + 1 + i * 28, i == 2 ? 0 : 8);
+        sl_w32(list + 1 + i * 28 + 11, i == 0 ? 1 : i == 1 ? 2 : UINT32_MAX);
+    }
+    size_t n = 7;
+    n += field(p + n, 1, &altitude, 1); n += field(p + n, 0x10, list, sizeof(list));
+    p[0] = 4; sl_w16(p + 1, 0); sl_w16(p + 3, 0x25); sl_w16(p + 5, (uint16_t)(n - 7)); return n;
+}
 static void begin_running(struct sl_client *c) {
     uint8_t p[128]; struct sl_action a;
     memset(c, 0, sizeof(*c)); sl_begin(c, 0, 30); sl_server(c, true, 16, 2, 0, 0, 75, 1);
-    a = send_action(c, 2); CHECK(a.message == 0x21 && a.length == 18 && sl_r64(a.bytes + 10) == 1);
+    a = send_action(c, 2); CHECK(a.message == 0x21 && a.length == 18 && sl_r64(a.bytes + 10) == 0x83);
     CHECK(sl_receive(c, 0, 75, p, ack(p, &a, 0, 0), 3));
     a = send_action(c, 4); CHECK(a.message == 0x22 && a.length == 25);
-    /* LOC Start: session, single recurrence and intermediate reports disabled. */
-    static const uint8_t options[] = { 0x10, 4, 0, 2, 0, 0, 0, 0x12, 4, 0, 2, 0, 0, 0 };
+    /* LOC Start: session, single recurrence and intermediate reports enabled. */
+    static const uint8_t options[] = { 0x10, 4, 0, 2, 0, 0, 0, 0x12, 4, 0, 1, 0, 0, 0 };
     CHECK(a.bytes[7] == 1 && sl_r16(a.bytes + 8) == 1 && a.bytes[10] == c->session);
     CHECK(memcmp(a.bytes + 11, options, sizeof(options)) == 0);
     CHECK(sl_receive(c, 0, 75, p, ack(p, &a, 0, 0), 5)); CHECK(c->state == SL_RUNNING);
@@ -115,6 +130,39 @@ static void protocol_tests(void) {
         }
     } tests++;
 }
+static void diagnostic_tests(void) {
+    struct sl_client c; uint8_t p[256]; size_t n;
+    begin_running(&c);
+    CHECK(sl_receive(&c, 0, 75, p, engine(p, 1), 10));
+    CHECK(c.engine_indications == 1 && c.engine_state == 1 && c.last_rx_diagnostic);
+    CHECK(c.state == SL_RUNNING && !c.satellite && !c.report_final);
+    n = satellites(p); CHECK(sl_receive(&c, 0, 75, p, n, 11));
+    CHECK(c.sv_indications == 1 && c.sv_total == 3 && c.sv_search == 1 && c.sv_track == 1);
+    CHECK(!sl_receive(&c, 1, 75, p, n, 12));
+    CHECK(c.sv_indications == 1 && c.reject_source == 1 && c.reject_last_message == 0x25);
+    CHECK(c.reject_last_node == 1 && c.reject_last_length == n);
+    CHECK(!sl_receive(&c, 0, 75, p, engine(p, 3), 13));
+    CHECK(c.engine_indications == 1 && c.reject_malformed == 1 && c.engine_state == 1);
+    n = satellites(p); p[14] = 4; /* list count no longer matches TLV width */
+    CHECK(!sl_receive(&c, 0, 75, p, n, 14));
+    CHECK(c.sv_indications == 1 && c.reject_malformed == 2);
+    for (unsigned i = 0; i < 6; i++) {
+        memset(p, 0xff, sizeof(p));
+        CHECK(!sl_receive(&c, 0, 75, i ? p : NULL, i, 14));
+        CHECK(c.reject_last_reason == SL_REJECT_MALFORMED && c.reject_last_length == i);
+    }
+    c.engine_indications = UINT32_MAX;
+    CHECK(sl_receive(&c, 0, 75, p, engine(p, 2), 14));
+    CHECK(c.engine_indications == UINT32_MAX && c.engine_state == 2);
+    n = position(p, c.session, 1, 0, 0, 8, 0);
+    CHECK(sl_receive(&c, 0, 75, p, n, 15));
+    CHECK(c.last_rx_diagnostic && c.intermediate_indications == 1 && !c.report_final);
+    n = position(p, c.session, 0, 0, 0, 8, 1);
+    CHECK(sl_receive(&c, 0, 75, p, n, 16)); CHECK(!c.last_rx_diagnostic && c.report_final);
+    sl_begin(&c, 20, 30);
+    CHECK(!c.engine_indications && !c.sv_indications && !c.reject_source && !c.intermediate_indications);
+    tests++;
+}
 
 /* Real wrapper with a synchronous mock owner; blocking transport entrypoints abort. */
 struct hakios_qrtr_port { unsigned unused; } fake_port;
@@ -162,6 +210,23 @@ static void wrapper_tests(void) {
     next_send_error = EAGAIN; hakios_loc_poll(); CHECK(loc_client.state == SL_REGISTER_READY);
     hakios_loc_poll(); CHECK(loc_client.state == SL_REGISTER_WAIT); inject_ack(0, 0);
     hakios_loc_poll(); CHECK(loc_client.state == SL_START_WAIT); inject_ack(0, 0);
+    for (unsigned i = 0; i < 200; i++) {
+        saved_receive(saved_context, 0, 91, p, engine(p, i % 2 + 1));
+        size_t sv_length = satellites(p); saved_receive(saved_context, 0, 91, p, sv_length);
+    }
+    CHECK(loc_count == 2 && loc_dropped == 0 && loc_client.engine_indications == 200 && loc_client.sv_indications == 200);
+    char status_output[2048]; struct ln_status parsed_status;
+    req = (struct sysctl_req){ .oldptr = status_output, .oldlen = sizeof(status_output) };
+    CHECK(loc_status_sysctl(NULL, NULL, 0, &req) == 0);
+    CHECK(ln_parse_status(status_output, req.oldidx, &parsed_status) == 0);
+    CHECK(parsed_status.format == 2 && parsed_status.engine_indications == 200 && parsed_status.sv_track == 1);
+    /* A rejected unknown flag must remain observable rather than making the
+     * status itself unparseable. No rejected bytes enter the evidence ring. */
+    memset(p, 0xff, sizeof(p)); saved_receive(saved_context, 0, 91, p, 7);
+    req = (struct sysctl_req){ .oldptr = status_output, .oldlen = sizeof(status_output) };
+    CHECK(loc_status_sysctl(NULL, NULL, 0, &req) == 0);
+    CHECK(ln_parse_status(status_output, req.oldidx, &parsed_status) == 0);
+    CHECK(parsed_status.reject_last_flag == 255 && parsed_status.reject_last_reason == 3 && loc_count == 2);
     size_t n = position(p, loc_client.session, 0, 0, 0, 8, 1); saved_receive(saved_context, 0, 91, p, n);
     hakios_loc_poll(); CHECK(loc_client.state == SL_STOP_WAIT); inject_ack(0, 0); hakios_loc_poll();
     CHECK(loc_client.state == SL_DONE && loc_client.outcome == SL_GNSS && closes == 1 && !loc_work); tests++;
@@ -180,12 +245,15 @@ static void wrapper_tests(void) {
     for (unsigned i = 0; i < 10; i++) {
         n = position(p, loc_client.session, 1, 0, 0, 8, 0); saved_receive(saved_context, 0, 91, p, n);
     }
-    CHECK(loc_count == 8 && loc_dropped == 4);
+    CHECK(loc_count == 2 && loc_dropped == 0 && loc_client.intermediate_indications == 10);
+    n = position(p, loc_client.session, 0, 0, 0, 8, 1); saved_receive(saved_context, 0, 91, p, n);
+    hakios_loc_poll(); inject_ack(0, 0); hakios_loc_poll();
+    CHECK(loc_client.state == SL_DONE && loc_count == 4 && loc_dropped == 0);
     req = (struct sysctl_req){ .oldptr = raw, .oldlen = sizeof(raw) };
-    CHECK(loc_packets_sysctl(NULL, NULL, 0, &req) == 0 && sl_r32(raw + 12) == 8 && sl_r32(raw + 16) == 4);
+    CHECK(loc_packets_sysctl(NULL, NULL, 0, &req) == 0 && sl_r32(raw + 12) == 4 && sl_r32(raw + 16) == 0);
     size_t offset = SL_SNAPSHOT_HEADER;
     uint32_t previous = 0;
-    for (unsigned i = 0; i < 8; i++) {
+    for (unsigned i = 0; i < 4; i++) {
         CHECK(sl_r32(raw + offset) > previous); previous = sl_r32(raw + offset);
         offset += SL_RECORD_HEADER + sl_r32(raw + offset + 20);
     }
@@ -193,4 +261,4 @@ static void wrapper_tests(void) {
     for (size_t i = 0; i < sizeof(loc_records); i++) CHECK(((const uint8_t *)loc_records)[i] == 0);
     CHECK(loc_count == 0 && !loc_work && closes == 3); tests++;
 }
-int main(void) { protocol_tests(); wrapper_tests(); printf("LOC protocol/wrapper: %u groups passed\n", tests); return 0; }
+int main(void) { protocol_tests(); diagnostic_tests(); wrapper_tests(); printf("LOC protocol/wrapper: %u groups passed\n", tests); return 0; }
