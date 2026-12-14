@@ -189,6 +189,12 @@ static void diagnostic_tests(void) {
     n = satellites(p, false, false);
     CHECK(sl_receive(&c, 0, 75, p, n, 14));
     CHECK(c.sv_total == 0 && c.sv_search == 0 && c.sv_track == 0 && c.sv_unknown_status == 2);
+    CHECK(c.sv_missing == 1 && !c.sv_empty && c.sv_legacy_indications == 2);
+    uint8_t zero = 0;
+    n += field(p + n, 0x10, &zero, 1); sl_w16(p + 5, (uint16_t)(n - 7));
+    CHECK(sl_receive(&c, 0, 75, p, n, 14));
+    CHECK(c.sv_missing == 1 && c.sv_empty == 1 && c.sv_legacy_indications == 3);
+    CHECK(c.sv_indications == 5 && !c.sv_total && c.sv_peak == 4 && c.sv_search_peak == 1 && c.sv_track_peak == 2);
     for (unsigned i = 0; i < 6; i++) {
         memset(p, 0xff, sizeof(p));
         CHECK(!sl_receive(&c, 0, 75, i ? p : NULL, i, 14));
@@ -210,6 +216,7 @@ static void diagnostic_tests(void) {
     sl_begin(&c, 20, 30);
     CHECK(!c.engine_indications && !c.sv_indications && !c.reject_source && !c.intermediate_indications);
     CHECK(!c.sv_unknown_status && !c.sv_expanded_indications && c.bad_last_reason == SL_BAD_NONE);
+    CHECK(!c.sv_legacy_indications && !c.sv_missing && !c.sv_empty && !c.sv_peak && !c.sv_search_peak && !c.sv_track_peak);
     tests++;
 }
 
@@ -293,7 +300,8 @@ static void wrapper_tests(void) {
     CHECK(loc_client.reject_last_message == 0x24 && loc_client.reject_last_reason == SL_REJECT_SOURCE);
     req = (struct sysctl_req){ .oldptr = status_output, .oldlen = sizeof(status_output) };
     CHECK(loc_diag_sysctl(NULL, NULL, 0, &req) == 0);
-    CHECK(strstr(status_output, "format=1 generation=1 malformed=2 "));
+    CHECK(strstr(status_output, "format=2 generation=1 malformed=2 "));
+    CHECK(strstr(status_output, "sv_legacy_indications=201 sv_missing=0 sv_empty=0 sv_peak=176 sv_search_peak=1 sv_track_peak=1 "));
     CHECK(strstr(status_output, "bad_sv=1 ") && strstr(status_output, "bad_other=1 "));
     CHECK(strstr(status_output, "bad_frame=1 ") && strstr(status_output, "bad_sv_legacy_size=1 "));
     CHECK(strstr(status_output, "last_bad_transaction=17 last_bad_message=37 last_bad_length=127\n"));

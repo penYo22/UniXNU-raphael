@@ -40,6 +40,7 @@ struct sl_client {
     uint32_t reject_last_length, reject_last_node, reject_last_port;
     uint32_t bad_by_type[SL_BAD_TYPES], bad_by_reason[SL_BAD_REASONS];
     uint32_t bad_last_length, sv_expanded_indications, sv_unknown_status;
+    uint32_t sv_legacy_indications, sv_missing, sv_empty, sv_peak, sv_search_peak, sv_track_peak;
     enum sl_bad_reason bad_last_reason;
     uint16_t bad_last_transaction, bad_last_message;
     uint8_t bad_last_flag;
@@ -203,12 +204,19 @@ static inline enum sl_bad_reason sl_sv_info(struct sl_client *c, const uint8_t *
     if (!v || size != 1 || v[0] > 1) return SL_BAD_SV_ALTITUDE;
     struct sl_sv_counts s = {0};
     v = sl_field(p, n, 0x10, &size);
+    const bool legacy = v != NULL;
     if (v && !sl_sv_list(v, size, 28, &s)) return SL_BAD_SV_LEGACY_SIZE;
     v = sl_field(p, n, 0x11, &size);
     if (v && !sl_sv_list(v, size, 29, &s)) return SL_BAD_SV_EXPANDED_SIZE;
     /* The two lists can describe the same observations. Use the expanded
      * view if supplied, and retain counts only, never IDs or signal data. */
+    if (legacy) sl_inc(&c->sv_legacy_indications);
     if (v) sl_inc(&c->sv_expanded_indications);
+    if (!legacy && !v) sl_inc(&c->sv_missing);
+    else if (!s.total) sl_inc(&c->sv_empty);
+    if (s.total > c->sv_peak) c->sv_peak = s.total;
+    if (s.search > c->sv_search_peak) c->sv_search_peak = s.search;
+    if (s.track > c->sv_track_peak) c->sv_track_peak = s.track;
     sl_inc(&c->sv_indications);
     c->sv_total = s.total; c->sv_search = s.search; c->sv_track = s.track;
     uint32_t room = UINT32_MAX - c->sv_unknown_status;

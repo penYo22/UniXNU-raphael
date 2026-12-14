@@ -168,7 +168,8 @@ static int loc_diag_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1
     lck_mtx_lock(&loc_lock);
     const uint32_t *type = loc_client.bad_by_type, *why = loc_client.bad_by_reason;
     length = (size_t)snprintf(text, sizeof(text),
-        "format=1 generation=%u malformed=%u sv_expanded_indications=%u sv_unknown_status=%u "
+        "format=2 generation=%u malformed=%u sv_expanded_indications=%u sv_unknown_status=%u "
+        "sv_legacy_indications=%u sv_missing=%u sv_empty=%u sv_peak=%u sv_search_peak=%u sv_track_peak=%u "
         "bad_response=%u bad_position=%u bad_sv=%u bad_engine=%u bad_other=%u "
         "bad_frame=%u bad_response_tlvs=%u bad_response_result=%u "
         "bad_position_tlvs=%u bad_position_fields=%u bad_position_session=%u "
@@ -177,6 +178,8 @@ static int loc_diag_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1
         "bad_engine_tlvs=%u bad_engine_state=%u last_bad_reason=%u last_bad_flag=%u "
         "last_bad_transaction=%u last_bad_message=%u last_bad_length=%u\n",
         loc_client.generation, loc_client.malformed, loc_client.sv_expanded_indications, loc_client.sv_unknown_status,
+        loc_client.sv_legacy_indications, loc_client.sv_missing, loc_client.sv_empty,
+        loc_client.sv_peak, loc_client.sv_search_peak, loc_client.sv_track_peak,
         type[SL_BAD_RESPONSE], type[SL_BAD_POSITION], type[SL_BAD_SV], type[SL_BAD_ENGINE], type[SL_BAD_OTHER],
         why[SL_BAD_FRAME], why[SL_BAD_RESPONSE_TLVS], why[SL_BAD_RESPONSE_RESULT],
         why[SL_BAD_POSITION_TLVS], why[SL_BAD_POSITION_FIELDS], why[SL_BAD_POSITION_SESSION],
