@@ -336,6 +336,115 @@ int main() {
     subprocess.run([str(binary)], check=True, timeout=30)
 
 
+def display_wait_test(tmp, fb, gpu, compiler, flags):
+    # Replay actual C governor code and link the display gate from C++.
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#define MAX(a,b) ((a) > (b) ? (a) : (b))
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
+#define NSEC_PER_MSEC 1000000ULL
+#define GPU_NLEVELS 6
+typedef int *event_t;
+static int a630_pm_chan, a630_gov, a630_awake=1, a630_stamps;
+static uint32_t a630_input_level=4, a630_input_votes, a630_level=1, a630_level_max=5;
+static uint32_t a630_boost_level=3, gov_prev_submits, gov_rate, gov_low_windows;
+static uint64_t a630_input_until, gov_win_ns, gov_win_busy_ns, gov_busy_pct, gov_boost_until;
+static struct { uint32_t submissions, seqno; } a630_dev;
+static struct board { bool a640; } board, *gb=&board;
+static unsigned wakes, changes, completed;
+static int knob;
+static void PE_parse_boot_argn(const char *name, int *out, unsigned size) {
+    assert(!__builtin_strcmp(name,"sweetgpuwait") && size==sizeof(int));
+    if(knob != -1) *out=knob;
+}
+static uint64_t mach_absolute_time(void) { return 50000000; }
+static void nanoseconds_to_absolutetime(uint64_t ns,uint64_t *out) { *out=ns; }
+static uint64_t gpu_busy_collect(void) { assert(false); return 0; }
+static bool sweet_gpu_fence_done(uint32_t fence) { return (int32_t)(completed-fence)>=0; }
+bool sweet_gpu_fence_passed(uint32_t fence) { return !fence || sweet_gpu_fence_done(fence); }
+static void thread_wakeup(event_t p) { assert(p==&a630_pm_chan); ++wakes; }
+static bool gpu_set_level(unsigned level) {
+    assert(a630_awake && a630_gov && level && level <= a630_level_max);
+    a630_level=level; ++changes; return true;
+}
+// DECLARATIONS
+static unsigned configure(bool raphael, int gov, int mode, int setting) {
+    a640_display_level=0; gb->a640=raphael; a630_gov=gov; knob=setting;
+    // INIT
+    return a640_display_level;
+}
+// FUNCTIONS
+extern int gate(unsigned fence, unsigned age_us, bool scanout, bool fresh);
+int main(void) {
+    assert(!configure(false,1,8,-1) && !configure(true,1,7,-1));
+    assert(!configure(true,0,8,-1) && !configure(true,1,8,6));
+    assert(!configure(true,1,8,0));
+    assert(gate(1,2000,true,true)==0 && !wakes);
+    assert(configure(true,1,8,-1)==4);
+    assert(gate(1,999,true,true)==0 && !wakes);
+    assert(gate(1,1000,true,false)==0 && wakes==1 && !changes);
+    assert(gate(1,1250,true,false)==0 && a640_display_hints==1);
+    completed=1;
+    assert(!gpu_interactive_tick(0) && !changes); /* finished before PM ran */
+    assert(gate(1,3000,true,false)==1);
+    assert(gate(2,3000,false,true)==0 && gate(2,50001,true,true)==2 && wakes==1);
+    assert(gate(3,2000,true,true)==0 && gate(4,2000,true,true)==0 && wakes==2);
+    completed=3;
+    unsigned floor=gpu_interactive_tick(0);
+    assert(floor==4 && changes==1 && a640_display_votes==1 && !a630_input_votes);
+    gov_low_windows=1;
+    gpu_gov_tick(100*NSEC_PER_MSEC,floor);
+    assert(a630_level==4 && changes==1); /* quiet window cannot undo this vote */
+    assert(!gpu_interactive_tick(1));
+    gpu_gov_tick(100*NSEC_PER_MSEC,0); gpu_gov_tick(100*NSEC_PER_MSEC,0);
+    assert(a630_level==3); /* normal downclock resumes */
+    a630_level_max=2; a630_level=1;
+    assert(configure(true,1,8,5)==2);
+    sweet_gpu_display_wait(5);
+    assert(gpu_interactive_tick(2)==2 && a630_level==2);
+    a630_awake=0; a630_level=1; sweet_gpu_display_wait(6);
+    assert(!gpu_interactive_tick(3) && a630_level==1);
+    a630_awake=1; a630_input_until=100; a630_level_max=5;
+    sweet_gpu_display_wait(7); gpu_interactive_tick(4);
+    assert(a630_level==4 && a630_input_votes==1 && a640_display_votes==2);
+    sweet_gpu_display_wait(8); a630_gov=0;
+    assert(!gpu_interactive_tick(5));
+}
+'''
+    decl = '\n'.join(line for line in gpu.splitlines() if line.startswith('static uint32_t a640_display_'))
+    init = method(gpu, 'if (gb->a640 && a630_gov && mode == 8)')
+    funcs = '\n'.join(method(gpu, sig) for sig in (
+        'void\nsweet_gpu_display_wait(uint32_t fence)', 'static unsigned\ngpu_input_floor(uint64_t now)',
+        'static unsigned\ngpu_interactive_tick(uint64_t now)', 'static void\ngpu_gov_tick(uint64_t dt, unsigned display_floor)'))
+    src = tmp / 'wait.c'
+    src.write_text(code.replace('// DECLARATIONS', decl).replace('// INIT', init).replace('// FUNCTIONS', funcs))
+    gate = tmp / 'gate.cpp'
+    gate.write_text(r'''
+#include <cstdint>
+extern "C" void sweet_gpu_display_wait(uint32_t);
+extern "C" bool sweet_gpu_fence_passed(uint32_t);
+constexpr uint64_t NSEC_PER_MSEC=1000000;
+static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *out) { *out=n; }
+struct AppleCLCD {
+    uint32_t fPendFence; uint64_t fPendAbs; bool fScanout, fPendHinted;
+    struct { unsigned gpuHoldTimeouts, gpuDrops, gpuHolds; } fSt;
+    int gpuGateOpen(uint64_t);
+};
+extern "C" int gate(unsigned fence, unsigned us, bool scanout, bool fresh) {
+    static AppleCLCD fb{};
+    if (fresh) fb={fence, 1000, scanout, false, {}};
+    return fb.gpuGateOpen(1000+1000ull*us);
+}
+''' + method(fb, 'int\nAppleCLCD::gpuGateOpen(uint64_t now)'))
+    obj, binary = tmp / 'wait.o', tmp / 'wait'
+    subprocess.run([compiler, '-x', 'c', '-std=gnu11', *flags[1:], '-c', str(src), '-o', str(obj)], check=True)
+    subprocess.run([compiler, *flags, str(gate), str(obj), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
+    print('PASS A640 display demand, PM fence recheck, coalescing, caps, sleep, rollback and downclock')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--compiler', default=os.environ.get('CXX', 'c++'))
@@ -343,7 +452,7 @@ def main():
     args = ap.parse_args()
     repo = Path(__file__).resolve().parents[2]
     checker = runpy.run_path(str(repo / 'tools/raphael/check-patch-series.py'))
-    selected = {GPU, FB, 'bsd/dev/sweet_fb.c', 'bsd/sys/sweet_fb_stats.h',
+    selected = {GPU, FB, 'bsd/dev/sweet_a630.c', 'bsd/dev/sweet_fb.c', 'bsd/sys/sweet_fb_stats.h',
                 *('iokit/Kernel/arm/' + n for n in HEADERS)}
     with tempfile.TemporaryDirectory(prefix='raphael-official-binding-') as td:
         tmp = Path(td)
@@ -382,6 +491,7 @@ def main():
         subprocess.run([args.compiler, *flags, str(test), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=30)
         stats_test(tmp, fb, (tmp / 'bsd/dev/sweet_fb.c').read_text(), args.compiler, args.sanitize)
+        display_wait_test(tmp, fb, (tmp / 'bsd/dev/sweet_a630.c').read_text(), args.compiler, flags)
         return 0
 
 

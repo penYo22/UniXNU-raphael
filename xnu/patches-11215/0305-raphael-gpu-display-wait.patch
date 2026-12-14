@@ -1,0 +1,201 @@
+Raphael A640 display wait hint for the PM governor (0305)
+
+Adapt the display demand signal from UniXNU/GopFramebuffer f768618 to the
+Sweet single-ring fence and A640 governor. Skip short waits, coalesce hints
+and check for completion again on the PM thread before changing levels.
+
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+index c319c78..83c3fa1 100644
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -381,6 +381,8 @@ static uint32_t a630_input_ms = 300;    /* sweetgpuinputms=MS: hold after the la
+ static uint32_t a630_input_events;      /* touch events accepted by the hook (rate-limited) */
+ static uint32_t a630_input_votes;       /* level votes made because of the input floor */
+ static int a630_pm_chan;                /* the PM thread's sleep channel; the hook wakes it on the first event of a burst */
++static uint32_t a640_display_level, a640_display_fence;
++static uint32_t a640_display_hints, a640_display_votes;
+ static void *gmu_fw;                    /* kept for warm re-boots (stage 8 only) */
+ static size_t gmu_fw_size;
+ 
+@@ -4489,6 +4491,7 @@ gpu_set_level(unsigned lvl)
+ 	}
+ 	a630_dcvs_errors++;
+ 	a630_dcvs_broken = true;
++	__atomic_store_n(&a640_display_level, 0, __ATOMIC_RELAXED);
+ 	printf("SWEET GPU: GX level vote %u failed (OOB DCVS_SET %s, DCVS_RETURN 0x%08x); %sstaying at level %u\n", lvl,
+ 	    ok ? "acknowledged" : "TIMED OUT", ret, a630_gov ? "governor off, " : "", a630_level);
+ 	a630_gov = 0;
+@@ -4545,6 +4548,20 @@ sweet_gpu_input_boost(uint64_t now)
+ 	}
+ }
+ 
++/* Called with the framebuffer lock held. The fence is only a hint, never
++ * an acknowledgement. Only the PM thread may issue a display-driven vote. */
++void sweet_gpu_display_wait(uint32_t fence);
++void
++sweet_gpu_display_wait(uint32_t fence)
++{
++	if (fence && __atomic_load_n(&a640_display_level, __ATOMIC_RELAXED)) {
++		__atomic_fetch_add(&a640_display_hints, 1, __ATOMIC_RELAXED);
++		if (!__atomic_exchange_n(&a640_display_fence, fence, __ATOMIC_RELAXED)) {
++			thread_wakeup((event_t)&a630_pm_chan);
++		}
++	}
++}
++
+ /* The floor the input boost asks for right now (0 = none). */
+ static unsigned
+ gpu_input_floor(uint64_t now)
+@@ -4556,18 +4573,31 @@ gpu_input_floor(uint64_t now)
+  * PM thread, lock held. Awake: vote the floor now. Asleep: only raise the target level, the next resume's
+  * gpu_hfi_start_dcvs() votes it (no wake for a touch).
+  */
+-static void
+-gpu_input_tick(uint64_t now)
+-{
+-	unsigned lvl = gpu_input_floor(now);
++static unsigned
++gpu_interactive_tick(uint64_t now)
++{
++	unsigned input = gpu_input_floor(now), display = 0;
++	if (__atomic_load_n(&a640_display_fence, __ATOMIC_RELAXED)) {
++		uint32_t fence = __atomic_exchange_n(&a640_display_fence, 0, __ATOMIC_RELAXED);
++		if (a630_gov && a630_awake && !sweet_gpu_fence_passed(fence)) {
++			unsigned target = __atomic_load_n(&a640_display_level, __ATOMIC_RELAXED);
++			display = MIN(target, a630_level_max);
++		}
++	}
++	unsigned lvl = MAX(input, display);
+ 
+ 	if (lvl && a630_level < lvl) {
+ 		if (!a630_awake) {
+ 			a630_level = lvl;
+ 		} else if (gpu_set_level(lvl)) {
+-			a630_input_votes++;
++			if (display > input) {
++				__atomic_fetch_add(&a640_display_votes, 1, __ATOMIC_RELAXED);
++			} else {
++				a630_input_votes++;
++			}
+ 		}
+ 	}
++	return display;
+ }
+ 
+ /* Busy ticks (19.2 MHz) of the submissions completed since the last call, from the CP's own stamps. */
+@@ -4602,7 +4632,7 @@ gpu_busy_collect(void)
+  * (>= 80% up one level, >= 90% two, >= 95% to the cap; < 30% twice in a row one down) never goes below the floor.
+  */
+ static void
+-gpu_gov_tick(uint64_t dt)
++gpu_gov_tick(uint64_t dt, unsigned display_floor)
+ {
+ 	if (!sweet_gpu_fence_done(a630_dev.seqno)) {
+ 		gov_win_busy_ns += dt;
+@@ -4630,6 +4660,7 @@ gpu_gov_tick(uint64_t dt)
+ 	}
+ 	unsigned floor_lvl = (a630_boost_level && now < gov_boost_until) ? MIN(a630_boost_level, cap) : 1;
+ 	floor_lvl = MAX(floor_lvl, gpu_input_floor(now));
++	floor_lvl = MAX(floor_lvl, display_floor);
+ 	if (!a630_gov) {
+ 		return;
+ 	}
+@@ -4667,7 +4698,7 @@ static int
+ sweet_gpu_sysctl SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2)
+-	char buf[768], pids[96];
++	char buf[1024], pids[96];
+ 	uint32_t clients = 0;
+ 	const char *state = !a630_dev.ready ? "off" : a630_dev.lost ? "lost" : a630_awake ? "on" : "slumber";
+ 	unsigned lvl = a630_awake ? a630_level : 0;
+@@ -4684,11 +4715,14 @@ sweet_gpu_sysctl SYSCTL_HANDLER_ARGS
+ 	}
+ 	n = snprintf(buf, sizeof(buf),
+ 	    "state=%s level=%u mhz=%u max_level=%u freq=%s busy_pct=%llu clients=%u pids=%s submitted=%u completed=%u "
+-	    "suspends=%u resumes=%u recoveries=%u hangs=%u idle_ms=%u hwcg=%u boost_level=%u boosted=%u submits_100ms=%u dcvs_sets=%u dcvs_errors=%u input_level=%u input_ms=%u input_boosts=%u input_boosted=%u input_votes=%u gvm_tables=%u/%u gvm_free_ranges=%u total_ms=%llu res_ms=",
++	    "suspends=%u resumes=%u recoveries=%u hangs=%u idle_ms=%u hwcg=%u boost_level=%u boosted=%u submits_100ms=%u dcvs_sets=%u dcvs_errors=%u input_level=%u input_ms=%u input_boosts=%u input_boosted=%u input_votes=%u "
++	    "display_level=%u display_hints=%u display_votes=%u gvm_tables=%u/%u gvm_free_ranges=%u total_ms=%llu res_ms=",
+ 	    state, lvl, lvl ? gpu_levels[lvl].mhz : 0, a630_level_max, a630_gov ? "gov" : "fixed", gov_busy_pct, clients, pids,
+ 	    a630_dev.seqno, a630_dev.ready && cp_memory ? *(volatile uint32_t *)(cp_memory + SCRATCH_OFF + SCRATCH_FENCE) : 0,
+ 	    a630_suspends, a630_resumes, a630_recoveries, a630_dev.hangs, a630_idle_ms, a630_hwcg, a630_boost_level, (unsigned)(a630_boost_level && mach_absolute_time() < gov_boost_until), gov_rate, a630_level_sets, a630_dcvs_errors,
+-	    a630_input_level, a630_input_ms, a630_input_events, (unsigned)(a630_input_level && mach_absolute_time() < a630_input_until), a630_input_votes, ptp_used, (unsigned)PTP_PAGES, gvm_nfree, tot / NSEC_PER_MSEC);
++	    a630_input_level, a630_input_ms, a630_input_events, (unsigned)(a630_input_level && mach_absolute_time() < a630_input_until), a630_input_votes,
++	    __atomic_load_n(&a640_display_level, __ATOMIC_RELAXED), __atomic_load_n(&a640_display_hints, __ATOMIC_RELAXED),
++	    __atomic_load_n(&a640_display_votes, __ATOMIC_RELAXED), ptp_used, (unsigned)PTP_PAGES, gvm_nfree, tot / NSEC_PER_MSEC);
+ 	(void)now_in;
+ 	for (unsigned i = 0; i < 8 && n > 0 && (size_t)n < sizeof(buf); i++) {
+ 		if (i) {
+@@ -4737,9 +4771,9 @@ a630_pm_thread(void *arg, wait_result_t wr)
+ 		last = now;
+ 		if (a630_dev.ready && !a630_dev.lost) {
+ 			res_ns[a630_awake ? MIN(a630_level, 7u) : 0] += dt;
+-			gpu_input_tick(now);                            /* before the governor: its floor includes the input floor */
++			unsigned display_floor = gpu_interactive_tick(now);
+ 			if (a630_awake) {
+-				gpu_gov_tick(dt);                       /* measures always, acts only with sweetgpufreq=gov */
++				gpu_gov_tick(dt, display_floor);
+ 				if (a630_idle_ms && ns_since(a630_last_active) >= (uint64_t)a630_idle_ms * NSEC_PER_MSEC && gpu_cp_idle_now()) {
+ 					bool first = a630_suspends == 0;
+ 					if (first) {
+@@ -5006,6 +5040,14 @@ sweet_a630_probe(void)
+ 				a630_level = (unsigned)MIN((unsigned)(fb[0] - '0'), a630_level_max);
+ 			}                                       /* "off": fixed lowest level (default) */
+ 		}
++		if (gb->a640 && a630_gov && mode == 8) {
++			int level = 4;  /* Raphael L4, 499 MHz. sweetgpuwait=0 disables the hint. */
++			(void)PE_parse_boot_argn("sweetgpuwait", &level, sizeof(level));
++			if (level > 0 && level < (int)GPU_NLEVELS) {
++				unsigned target = MIN((unsigned)level, a630_level_max);
++				__atomic_store_n(&a640_display_level, target, __ATOMIC_RELAXED);
++			}
++		}
+ 	}
+ 	if (mode <= 2) {
+ 		a630_run(mode);         /* no firmware, no waiting */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1c81dde..bc589a5 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -58,7 +58,8 @@ extern "C" int sweet_fb_hud;
+ extern "C" uint32_t sweet_gpu_fence_snapshot(void);     /* bsd/dev/sweet_a630.c (0229) */
+ extern "C" bool sweet_gpu_blit_window(uint64_t pa, uint64_t size);      /* bsd/dev/sweet_a630.c (0240) */
+ extern "C" uint32_t sweet_gpu_blit(uint64_t src_pa, uint32_t src_pitch, uint64_t dst_pa, uint32_t dst_pitch, uint32_t w, uint32_t h);
+-extern "C" bool sweet_gpu_fence_passed(uint32_t fence);                    /* bsd/dev/sweet_fb.c: sysctl kern.sweet_fb_hud (patch 0213) */
++extern "C" bool sweet_gpu_fence_passed(uint32_t fence);
++extern "C" void sweet_gpu_display_wait(uint32_t fence);
+ 
+ /*
+  * 0228: per-frame trace for frame pacing (sysctl kern.sweet_fb_trace). One record per swap id (ring of 128, index id & 127):
+@@ -508,6 +509,7 @@ public:
+ 	uint32_t      fSwapNewest, fSwapScanID, fSwapPrevScan, fSwapDone, fCurSwapID;
+ 	uint32_t      fPendFence;       /* 0229: newest GPU fence submitted when the pending swap arrived */
+ 	uint64_t      fPendAbs;         /* 0229: when it arrived */
++	bool          fPendHinted;      /* at most one governor hint per pending swap, under fLock */
+ 	int           gpuGateOpen(uint64_t now);   /* 0279: 1 open, 0 still drawing, 2 GPU never finished */
+ 	uint32_t      fSwapDepth;       /* sweetfb_swapdepth: 1 = SwapWait(N) waits until N latched, 2 (default) = until N-1 latched */
+ 	bool          fWatching;        /* a frame is queued: the swap timer polls for its latch every 500 us */
+@@ -1379,6 +1381,15 @@ AppleCLCD::gpuGateOpen(uint64_t now)
+ 		fPendFence = 0;
+ 		return 2;
+ 	}
++	/* Skip waits shorter than 1 ms. Only the PM thread changes GPU frequency. */
++	if (fScanout && !fPendHinted) {
++		uint64_t hintDelay;
++		nanoseconds_to_absolutetime(NSEC_PER_MSEC, &hintDelay);
++		if (now - fPendAbs >= hintDelay) {
++			fPendHinted = true;
++			sweet_gpu_display_wait(fPendFence);
++		}
++	}
+ 	fSt.gpuHolds++;
+ 	return 0;
+ }
+@@ -1700,6 +1711,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	fSt.swaps++;
+ 	fPendFence = sweet_gpu_fence_snapshot();
+ 	fPendAbs = mach_absolute_time();
++	fPendHinted = false;
+ 	__atomic_store_n(&fSwapNewest, get32(rec, 0x50), __ATOMIC_RELEASE);
+ 	{
+ 		struct sweet_fb_trace_rec *tr = &sweet_fb_trace[get32(rec, 0x50) & (SWEET_FB_TRACE_N - 1)];
