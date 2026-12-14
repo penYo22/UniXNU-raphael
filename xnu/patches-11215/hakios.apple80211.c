@@ -377,6 +377,17 @@ get(struct apple80211req *request)
 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
 		request->req_val = 1;
 		return 0;
+	case 106: {
+		/* iOS 18 wifid reads RSSI bounds before joining. A zero threshold
+		 * excludes normal negative dBm readings (Bergamota 78a5d3f). */
+		if (!hakios_is_raphael()) {
+			return EOPNOTSUPP;
+		}
+		const struct { uint32_t version; int32_t min_dbm, max_dbm, auto_join_dbm; } bounds = {
+			.version = 1, .min_dbm = -100, .max_dbm = -30, .auto_join_dbm = -80
+		};
+		return give(request, &bounds, sizeof(bounds));
+	}
 	case 27:
 	case 254: {                             /* the channels the radio may tune to */
 		struct apple80211_channels *answer;

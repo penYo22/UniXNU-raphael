@@ -180,8 +180,25 @@ static void test_join(unsigned length)
 	}
 }
 
+static void test_auto_join_bounds(void)
+{
+	int32_t bounds[5] = {0, 0, 0, 0, 42};
+	struct apple80211req req = {.req_type = 106, .req_data = (uintptr_t)bounds, .req_len = sizeof(bounds)};
+	/* wifid queries the threshold before the station has joined. */
+	assert(hakios_apple80211_ioctl(SIOCGA80211, &req) == 0);
+	assert(copied_out == 16 && bounds[4] == 42 && bounds[0] == 1);
+	assert(bounds[1] < bounds[3] && bounds[3] < bounds[2]);
+	assert(ap.rssi >= bounds[3] && -90 < bounds[3]);
+	req.req_len = 12;
+	bounds[3] = 42;
+	assert(hakios_apple80211_ioctl(SIOCGA80211, &req) == 0);
+	assert(copied_out == 12 && bounds[3] == 42);
+	puts("PASS: pre-association RSSI threshold and bounded reply");
+}
+
 int main(void)
 {
+	test_auto_join_bounds();
 	test_request(5456);
 	test_request(5528);
 	test_result(1164, 1024);
