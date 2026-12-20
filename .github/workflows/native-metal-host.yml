@@ -1,0 +1,48 @@
+name: NativeMetal host build (pinned upstream)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/raphael-*']
+    paths:
+      - '.github/workflows/native-metal-host.yml'
+      - 'tools/raphael/run-native-metal-host-ci.py'
+      - 'tools/raphael/test-native-adreno-a640-compat.py'
+      - 'docs/RAPHAEL-NATIVEMETAL-A640-PORT.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-metal-host-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NATIVEMETAL_REPO: https://github.com/UniXNU/NativeMetal.git
+  NATIVEMETAL_SHA: cb6ca421255af4d34d3e05e18195835dc6f2e3f8
+
+jobs:
+  host-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install prebuilt toolchain packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ python3
+          g++ --version
+      - name: Fetch pinned NativeMetal source
+        run: |
+          git init -q "$RUNNER_TEMP/NativeMetal"
+          git -C "$RUNNER_TEMP/NativeMetal" fetch --depth 1 "$NATIVEMETAL_REPO" "$NATIVEMETAL_SHA"
+          git -C "$RUNNER_TEMP/NativeMetal" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/NativeMetal" rev-parse HEAD)" = "$NATIVEMETAL_SHA"
+          git -C "$RUNNER_TEMP/NativeMetal" log -1 --oneline
+      - name: Verify Raphael A640 adapter policy
+        run: python3 tools/raphael/test-native-adreno-a640-compat.py
+      - name: Build and run NativeMetal host suites
+        run: python3 tools/raphael/run-native-metal-host-ci.py "$RUNNER_TEMP/NativeMetal"

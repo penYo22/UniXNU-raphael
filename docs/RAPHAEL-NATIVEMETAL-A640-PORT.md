@@ -126,5 +126,12 @@ Apple SDK/frameworks and cannot be built as a Linux host binary. These limits
 do not change the A640 conclusion: the available A740 compiler/emitter output
 is a host validation result, not an A640 port.
 
+The dedicated `.github/workflows/native-metal-host.yml` workflow builds the
+pinned NativeMetal revision above on Ubuntu and runs the compiler-shim suite,
+the complete A740 PM4 host suite, the Rust workspace tests, and the Raphael
+A640 ABI policy model. It does not run the full Mesa-backed AIR-to-NIR corpus
+or link the Apple Objective-C++ Metal frontend, and it does not test a device.
+The separate XNU workflow is not a NativeMetal build.
+
 No NativeMetal shader or PM4 source from the research snapshots was copied into
 the Raphael kernel overlay. No phone was connected, rebooted or tested.
