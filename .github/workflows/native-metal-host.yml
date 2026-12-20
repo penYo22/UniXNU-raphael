@@ -46,5 +46,12 @@ jobs:
           git -C "$RUNNER_TEMP/NativeMetal" log -1 --oneline
       - name: Verify Raphael A640 adapter policy
         run: python3 tools/raphael/test-native-adreno-a640-compat.py
+      - name: Verify NativeAdreno v2 wire ABI layout
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror \
+            -Ixnu/gpu-abi \
+            tools/raphael/test-native-adreno-abi-v2-layout.cpp \
+            -o "$RUNNER_TEMP/native-adreno-abi-v2-layout-test"
+          "$RUNNER_TEMP/native-adreno-abi-v2-layout-test"
       - name: Build and run NativeMetal host suites
-        run: python3 tools/raphael/run-native-metal-host-ci.py "$RUNNER_TEMP/NativeMetal"
+        run: python3 -X faulthandler tools/raphael/run-native-metal-host-ci.py "$RUNNER_TEMP/NativeMetal"
