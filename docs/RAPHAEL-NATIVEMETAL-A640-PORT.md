@@ -60,6 +60,13 @@ caller IOVAs and arbitrary-page imports. Run it with:
 python tools/raphael/test-native-adreno-a640-compat.py
 ```
 
+The pinned NativeAdreno v2 wire header is mirrored at
+`xnu/gpu-abi/native_adreno_abi_v2.h` from UniXNU/Adreno740
+`0bd6c5e4528833401bd635224862c3f111587866` (MIT). Its fixed sizes, selector
+numbers and A640 `DeviceInfo` representation are compile-checked by
+`tools/raphael/test-native-adreno-abi-v2-layout.cpp`. This establishes the
+wire contract only; no NativeAdreno v2 kernel user client is implemented yet.
+
 ## Same-SoC source
 
 The latest inspected `UniXNU-andromeda` targets the Mi Mix 3 5G (SM8150 /

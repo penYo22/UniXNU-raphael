@@ -10,6 +10,25 @@ from pathlib import Path
 
 def run_native_metal_checks(repo: Path, temp: Path) -> None:
     schema = repo / "schema/include"
+    abi_test = temp / "native_adreno_abi_v2_layout_test"
+    subprocess.run(
+        [
+            "c++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{repo / 'xnu/gpu-abi'}",
+            str(repo / "tools/raphael/test-native-adreno-abi-v2-layout.cpp"),
+            "-o",
+            str(abi_test),
+        ],
+        check=True,
+    )
+    subprocess.run([str(abi_test)], check=True)
+
     shim = repo / "cpp/compiler-shim"
     shim_bin = temp / "compiler_shim_test"
     subprocess.run(

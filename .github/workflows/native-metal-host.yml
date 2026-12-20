@@ -8,6 +8,8 @@ on:
       - '.github/workflows/native-metal-host.yml'
       - 'tools/raphael/run-native-metal-host-ci.py'
       - 'tools/raphael/test-native-adreno-a640-compat.py'
+      - 'tools/raphael/test-native-adreno-abi-v2-layout.cpp'
+      - 'xnu/gpu-abi/native_adreno_abi_v2.h'
       - 'docs/RAPHAEL-NATIVEMETAL-A640-PORT.md'
 
 permissions:
