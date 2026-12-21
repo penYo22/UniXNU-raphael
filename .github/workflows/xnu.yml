@@ -33,7 +33,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main]
+    branches: [main, codex/raphael-nativemetal-a640-port]
     paths:
       - "xnu/patches-11215/**"
       - "wifi/lx/**"
