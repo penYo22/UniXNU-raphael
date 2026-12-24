@@ -1,8 +1,10 @@
 # Raphael NativeMetal / Adreno 640 port assessment
 
-Status: local port branch opened; the first host-only NativeAdreno ABI v2
-compatibility model is implemented; no A640 shader backend, kernel build or
-device test is claimed. This report is pinned to:
+Status: the existing Sweet user client now answers the NativeAdreno ABI v2
+discovery probe, `QUERY`, and `GET_DEVICE_INFO` through the NTNL tunnel. BO
+allocation, mapping, submission, fences, and the A640 shader backend are still
+unimplemented; this is an ABI discovery milestone, not a rendering port. No
+XNU kernel build or device test is claimed. This report is pinned to:
 
 - NativeMetal `349bfcfeed21fd55cd4c430c852b0ff76539a725`
 - Adreno740 `0bd6c5e4528833401bd635224862c3f111587866`
@@ -60,12 +62,21 @@ caller IOVAs and arbitrary-page imports. Run it with:
 python tools/raphael/test-native-adreno-a640-compat.py
 ```
 
+Patch `0306-raphael-native-adreno-v2-query.patch` adds the probe and the two
+read-only methods to the existing `SweetAdrenoUserClient` entry point. It
+accepts the tunnel through any already-admitted selector, leaves the legacy
+Sweet ABI1 dispatch unchanged, and rejects other v2 methods. The ABI query
+reports the existing A640 aperture and BO limit; device info reports only the
+known chip, GMEM, and IOVA facts, with unsupported cache and UBWC facts zeroed.
+
 The pinned NativeAdreno v2 wire header is mirrored at
 `xnu/gpu-abi/native_adreno_abi_v2.h` from UniXNU/Adreno740
 `0bd6c5e4528833401bd635224862c3f111587866` (MIT). Its fixed sizes, selector
 numbers and A640 `DeviceInfo` representation are compile-checked by
-`tools/raphael/test-native-adreno-abi-v2-layout.cpp`. This establishes the
-wire contract only; no NativeAdreno v2 kernel user client is implemented yet.
+`tools/raphael/test-native-adreno-abi-v2-layout.cpp`. The XNU workflow applies
+patch 0306 with the kernel source, but the standalone NativeMetal host workflow
+does not compile XNU. Passing these host checks does not establish that the
+NativeMetal backend can render on A640.
 
 ## Same-SoC source
 
@@ -79,10 +90,10 @@ AIR-to-NIR/A740 backend and does not supply a finished NativeMetal A640 port.
 
 ## Port sequence
 
-1. Keep the existing A640 GPU initialization, SMMU and ring driver. Add a
-   separately versioned NativeAdreno ABI v2 compatibility service that maps
-   validated BO import/map/free, submit and fence operations onto the existing
-   A640 implementation. Preserve the current ABI for existing clients.
+1. Keep the existing A640 GPU initialization, SMMU and ring driver. Extend the
+   0306 query-only tunnel with validated BO allocation/map/free, submit and
+   fence operations over the existing A640 implementation. Preserve the
+   current ABI for existing clients.
 2. Build an A6xx backend and PM4 emitter using an exact pinned Mesa/Freedreno
    revision. Initially support only a small, explicit format and render
    feature set; reject unsupported methods instead of reporting A740
