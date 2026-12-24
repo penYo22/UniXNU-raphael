@@ -21,7 +21,7 @@ concurrency:
 
 env:
   NATIVEMETAL_REPO: https://github.com/UniXNU/NativeMetal.git
-  NATIVEMETAL_SHA: cb6ca421255af4d34d3e05e18195835dc6f2e3f8
+  NATIVEMETAL_SHA: 349bfcfeed21fd55cd4c430c852b0ff76539a725
 
 jobs:
   host-build:

@@ -4,7 +4,7 @@ Status: local port branch opened; the first host-only NativeAdreno ABI v2
 compatibility model is implemented; no A640 shader backend, kernel build or
 device test is claimed. This report is pinned to:
 
-- NativeMetal `cb6ca421255af4d34d3e05e18195835dc6f2e3f8`
+- NativeMetal `349bfcfeed21fd55cd4c430c852b0ff76539a725`
 - Adreno740 `0bd6c5e4528833401bd635224862c3f111587866`
 - AdrenoMetal `a28c12ee2abee7ad6297c43f54a2629a6c3c33d1`
 - Raphael kernel overlay `0497e1f434e8b44c6b54dc5275837b56da5bdfbc`
@@ -134,7 +134,7 @@ do not change the A640 conclusion: the available A740 compiler/emitter output
 is a host validation result, not an A640 port.
 
 The dedicated `.github/workflows/native-metal-host.yml` workflow builds the
-pinned NativeMetal revision above on Ubuntu and runs the compiler-shim suite,
+reviewed NativeMetal revision above on Ubuntu and runs the compiler-shim suite,
 the complete A740 PM4 host suite, the Rust workspace tests, and the Raphael
 A640 ABI policy model. It does not run the full Mesa-backed AIR-to-NIR corpus
 or link the Apple Objective-C++ Metal frontend, and it does not test a device.
