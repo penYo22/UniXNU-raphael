@@ -50,21 +50,9 @@ env:
   MACOS_VERSION: ${{ inputs.macos_version || '15.3' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SWEET' }}
-  # Bump to throw away every cache (host tools + ccache) at once (upstream Bergamota docs/CI_CACHE.md).
+  # Bump to throw away the host-tools and Wi-Fi object caches.
   CACHE_VERSION: v2
-  # ccache: xnu's makedefs honour `CCACHE ?=` (KCC/KC++ = $(CCACHE) $(CC)), so the env var is
-  # enough; it deliberately does not wrap $(CC), which would confuse mig.
-  CCACHE: ccache
-  CCACHE_DIR: ${{ github.workspace }}/.ccache
   HOMEBREW_NO_AUTO_UPDATE: "1"
-  # NOT CCACHE_BASEDIR / CCACHE_NOHASHDIR: base_dir rewrote __FILE__ to ../../../../../xnu/... in
-  # the kernel (functionally harmless, but not byte-identical to an uncached build). The
-  # runner workspace path is constant, so absolute paths in the hash cost nothing.
-  CCACHE_COMPRESS: "1"
-  CCACHE_MAXSIZE: 5G
-  # fresh checkouts/generated headers have new mtimes; contents are still hashed
-  CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
-  CCACHE_COMPILERCHECK: content
 
 jobs:
   native-loc:
@@ -154,12 +142,12 @@ jobs:
           ls "$PDIR"
 
       - name: Deps
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           command -v jq
           command -v cmake
           command -v ninja
-          brew install --force-bottle ccache
+          brew install --force-bottle ripgrep
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
@@ -182,7 +170,6 @@ jobs:
           xcrun --find iig
           echo "XCODE_VER=$(xcodebuild -version | tr '\n ' '--')" >> "$GITHUB_ENV"
           echo "SDK_BUILD=$(xcrun --sdk macosx --show-sdk-build-version)" >> "$GITHUB_ENV"
-          ccache --version | head -1
 
       # Host tools (mig, ctfconvert/ctfmerge/ctfdump, availability.pl) are built from Apple's
       # bootstrap_cmds/dtrace/AvailabilityVersions repos: nothing in xnu/patches touches them,
@@ -195,16 +182,7 @@ jobs:
           path: hosttools-cache
           key: hosttools-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VER }}-${{ env.DXB_SHA }}-${{ env.MACOS_VERSION }}
 
-      - name: Restore ccache
-        id: ccache
-        uses: actions/cache/restore@v4
-        with:
-          path: .ccache
-          key: ccache-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ env.XCODE_VER }}-${{ env.DXB_SHA }}-${{ env.MACOS_VERSION }}-${{ env.KERNEL_CONFIG }}-${{ env.MACHINE_CONFIG }}-${{ github.run_id }}
-          restore-keys: |
-            ccache-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ env.XCODE_VER }}-${{ env.DXB_SHA }}-${{ env.MACOS_VERSION }}-${{ env.KERNEL_CONFIG }}-${{ env.MACHINE_CONFIG }}-
-
-      - name: Prepare host tools / ccache
+      - name: Prepare host tools
         run: |
           mkdir -p hosttools-cache
           if [ -f hosttools-cache/hosttools.tgz ]; then
@@ -228,8 +206,6 @@ jobs:
           PY
             grep -n -B1 -A1 hosttools.list dxb/build.sh
           fi
-          ccache -z
-          ccache -p | grep -E 'base_dir|cache_dir|max_size|sloppiness|compiler_check|hash_dir|compression ' || true
 
       # Stage B: the Wi-Fi driver object. It is built outside xnu because it needs Linux 7.0.14's
       # ath10k, FreeBSD 15.1's LinuxKPI and the SDK's cctools; 0292 links KERNEL_EXTRA_OBJECTS.
@@ -241,7 +217,6 @@ jobs:
 
       - name: Build the Wi-Fi driver object (ath10k.o)
         run: |
-          brew install ripgrep || true
           mkdir -p xnu-deps/host/bin
           # mk-ath10k.py links with Apple's ld and reads symbols with nm (repack/ld64 semantics)
           printf '#!/bin/sh\nexec "%s" "$@"\n' "$(xcrun -f ld)" > xnu-deps/host/bin/ld64
@@ -300,15 +275,6 @@ jobs:
             { echo '### failed compiles, re-run serially'; echo '```'; grep -E "error" out/recompile.txt | head -80; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: ccache stats
-        if: always()
-        id: ccstats
-        run: |
-          ccache -s
-          miss=$(ccache --print-stats | awk '$1=="cache_miss"{print $2}')
-          echo "cache misses this run: ${miss:-unknown}"
-          if [ "${miss:-1}" != "0" ]; then echo "dirty=true" >> "$GITHUB_OUTPUT"; fi
-
       - name: Snapshot host tools
         if: always() && hashFiles('hosttools-cache/hosttools.tgz') == '' && hashFiles('dxb/hosttools.list') != ''
         run: tar czf hosttools-cache/hosttools.tgz -C dxb/fakeroot -T dxb/hosttools.list && ls -la hosttools-cache
@@ -319,14 +285,6 @@ jobs:
         with:
           path: hosttools-cache
           key: ${{ steps.hosttools.outputs.cache-primary-key }}
-
-      # only write a new ccache entry when this run compiled something new
-      - name: Save ccache
-        if: always() && steps.ccstats.outputs.dirty == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .ccache
-          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Package build tree for local compiles
         if: ${{ !cancelled() && inputs.upload_buildtree }}
