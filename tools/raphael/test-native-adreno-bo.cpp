@@ -9,6 +9,9 @@
 #include <vector>
 #include "NativeAdrenoHandleIndex.h"
 #include "native_adreno_abi_v2.h"
+#ifdef RAPHAEL_NM_A640
+#include "test-a640-copy.hpp"
+#endif
 #define _Static_assert static_assert
 #include "SweetAdrenoABI.h"
 
@@ -249,6 +252,14 @@ static void trace(const char *format, ...) {
 #define printf trace
 #include "sweet-bo.inc"
 #undef printf
+
+#ifdef RAPHAEL_NM_A640
+extern "C" int32_t a640_test_call(uintptr_t id, const uint8_t *in, size_t len, uint8_t *out, size_t cap) {
+    IOExternalMethodArguments args{in, len, cap ? out : nullptr, cap};
+    auto *client = reinterpret_cast<SweetAdrenoUserClient *>(id);
+    return client->externalMethod(0, &args, nullptr, nullptr, nullptr);
+}
+#endif
 
 static bool sweet_board_raphael() { return board.a640; }
 static bool sweet_lowpool_cacheable() { return false; }
@@ -780,6 +791,61 @@ int main() {
     assert(!live && pages.empty() && !pendingCall && !a630_dev.bytes_mapped);
     assert(gvm_nfree == 1 && gvm_free[0].start == GVM_BASE && gvm_free[0].size == GVM_END - GVM_BASE);
     std::puts("PASS Native reclaim: close timeout, TLB retry, two clients, CP wrap, lost and recovered epochs, chunked unmap");
+#ifdef RAPHAEL_NM_A640
+    Header query{magic, NativeAdrenoMethodQuery};
+    nm::a640::Context ctx{{}, info, 7};
+    auto bind = [&](uint64_t va, uint64_t n, unsigned perm) {
+        alloc.req.bytes = (n + 4095) & ~4095ull;
+        uint64_t handle = 0;
+        assert(!create(handle) && !map(handle, va, perm));
+        return nm::a640::Mapping{{handle, va, perm, 0, 2, 0}, alloc.req.bytes, ctx.generation};
+    };
+    std::vector<uint8_t> firstCommands;
+    for (const bool full : {false, true}) {
+        SweetAdrenoUserClient copying{};
+        assert(copying.initWithTask(9, nullptr, 0));
+        connection = &copying;
+        assert(!call(0, &query, sizeof(query), &ctx.params, sizeof(ctx.params)));
+        const auto batch = readPlan(full);
+        auto srcTex = testTexture(full, false), dstTex = testTexture(full, true);
+        srcTex.backing = bind(srcTex.descriptor.gpu_addr.va, srcTex.descriptor.gpu_addr.size_bytes, 1);
+        dstTex.backing = bind(dstTex.descriptor.gpu_addr.va, dstTex.descriptor.gpu_addr.size_bytes, 3);
+        const auto commands = bind(GVM_BASE, 4096, 3);
+        assert(!beginCpu(commands.map.handle, cpu));
+        auto *memory = view(cpu.token);
+        auto wc = std::span(memory->storage).first(cpu.bytes);
+        const size_t offset = full ? 3072 : 0;
+        checkRejectedCopies(ctx, batch, srcTex, dstTex, commands, wc);
+        assert(nm::a640::emit_copy(ctx, batch, srcTex, dstTex, commands, offset, wc, job.req) == NM_EMIT_OK);
+        const auto &entry = job.req.buffers[0];
+        assert(job.req.buffer_count == 1 && entry.handle == commands.map.handle && entry.iova == GVM_BASE + offset);
+        std::fill(wc.begin(), wc.end(), 0xa5);
+        onWait = [] { completed = issued; };
+        a640_test_queue(reinterpret_cast<uintptr_t>(&copying), batch.data(), batch.size(), &srcTex, &dstTex,
+                        &commands, offset, wc.data(), wc.size());
+        // The second submission reached the CP, but its completion ticket was truncated in transit.
+        assert(!onWait && completed != issued && published.size() == 13 && published[5] == entry.iova &&
+               !published[6] && published[7] * 4 == entry.bytes);
+        const auto untouched = [](uint8_t v) { return v == 0xa5; };
+        assert(std::all_of(wc.begin(), wc.begin() + offset, untouched));
+        assert(std::all_of(wc.begin() + offset + entry.bytes, wc.end(), untouched));
+        const auto encoded = wc.subspan(offset, entry.bytes);
+        decodeCopy(encoded, srcTex, dstTex, entry.iova);
+        if (!full) firstCommands.assign(encoded.begin(), encoded.end());
+        memory->release();
+        assert(!endCpu(commands.map.handle, cpu.token));
+        for (auto handle : {srcTex.backing.map.handle, dstTex.backing.map.handle, commands.map.handle})
+            assert(drop(handle) == kIOReturnBusy);
+        // No receipt: close, without peeking at a ticket that the client never received.
+        assert(!copying.clientClose());
+        copying.free();
+        assert(live == 3 && pendingCall);
+        completed = issued;
+        for (unsigned i = 0; i < 8 && pendingCall; ++i) tick();
+        assert(!live && pages.empty() && !pendingCall);
+    }
+    std::puts("PASS NativeMetal Rust planner -> A640 PM4 -> NTNL Submit/WaitFence: RGBA8 and 1080x2340 BGRA8, lost reply, deferred BO retirement");
+#endif
     // Display IB slots share the CP with Native jobs; filling all sixteen must not overwrite slot 0.
     constexpr uint64_t pool = 0x30000000ull;
     assert(!sweet_gpu_blit_window(0xfffff000, 0x2000) && pages.empty());
@@ -797,6 +863,10 @@ int main() {
     const uint32_t firstBlit = blit(32);
     assert(firstBlit && generation == epoch);
     checkScanPackets(true);
+#ifdef RAPHAEL_NM_A640
+    assert(firstCommands.size() == published[7] * 4 && !std::memcmp(blitWords, firstCommands.data(), firstCommands.size()));
+    std::puts("PASS A640 kernel and Mesa-header NativeMetal copy IBs match byte for byte at equal addresses");
+#endif
     for (unsigned n = 1; n < 16; ++n) assert(blit(32 + n));
     const auto snapshot = std::vector<uint32_t>(blitWords, blitWords + sizeof(blitWords) / 4);
     const auto lastBlit = issued;

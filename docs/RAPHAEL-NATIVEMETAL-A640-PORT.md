@@ -5,8 +5,10 @@ Status: the Sweet user client handles the NTNL probe, `QUERY`, `GET_DEVICE_INFO`
 `BoCpuMap`, `BoCpuUnmap` and `BoFree`. The offline 0310 candidate adds
 single-ring `Submit`, `WaitFence` and deferred Native mapping reclaim. Patch
 0311 protects direct scanout and adds A640 state for the optional 2D copy.
-Imports, manifests and the A640 shader/PM4
-backend are still missing. No device test is claimed.
+The separate `native-metal/a640` candidate encodes a NativeMetal full linear
+texture copy into A6xx PM4 and submits it through NativeAdreno v2 in host
+replay. Imports, manifests, service integration, shaders and 3D rendering
+are still missing. No device test is claimed.
 The original host-build and research revisions are:
 
 - NativeMetal `349bfcfeed21fd55cd4c430c852b0ff76539a725`
@@ -205,6 +207,54 @@ the selected patch series with the kernel source, but the standalone NativeMetal
 does not compile XNU. Passing these host checks does not establish that the
 NativeMetal backend can render on A640.
 
+## NativeMetal A640 copy backend (offline)
+
+The C++20 [encoder](../native-metal/a640/copy.cpp) consumes the unmodified
+NativeMetal `CommandBatch` schema from `13fdbead63070f54d7f0a95dfbbac80874fc1c81`.
+It uses the pinned Mesa generated register fields and PM4 headers, not the
+A740 emitter. The only accepted command is `BlitCopyTexture` (24), linear
+RGBA8 or BGRA8 UNORM, identical source and destination formats and dimensions,
+one level, no rotation. Source and destination pitches may differ. The batch
+must contain two relocations (read, write). Its empty command resource slice
+is intentional: see `rust/metal-plan/src/batch_builder.rs` in that revision.
+
+The caller supplies independent records for live owned mappings. The encoder
+checks the ABI v2 query, actual A640 ID, address widths and aperture, GMEM,
+cache policy, resource generation, full descriptors, CRC, pitches, ranges,
+permissions and BO separation before touching command memory. It never treats
+a Metal token as a Native handle. A 1 KiB slot ends with 16 bytes reserved for
+the CCU timestamp; the kernel receives only the instruction bytes. There is no
+support for host imports, UBWC, texture views, nested IBs, metadata or draws.
+
+The Rust [copy queue](../native-metal/a640/queue.rs) uses the upstream
+`XnuAdrenoTransport` trait on a caller-supplied connection and a leased WC
+command mapping. It rejects mailbox-only transports. Only a successful wait
+on the full 64-bit ticket frees its slot. A timeout leaves it busy; a lost or
+truncated submit reply makes the queue unusable. The owner must then close the
+client and must not recycle the same storage. The caller retains the mappings
+and planner leases; the wrapper does not discover a service or import surfaces.
+
+Reproduce with the checkout above, Rust 2024 (`RUSTC` defaults to `rustc`),
+Clang and Python on Linux. The script builds three local Rust crates directly,
+without Cargo or a registry. Without `--native-metal` the original XNU preflight
+remains independent of the checkout and of Rust.
+
+```sh
+python3 tools/raphael/test-official-gpu.py --compiler clang++ --sanitize --native-metal ../NativeMetal
+python3 tools/raphael/test-fb-deadlines.py
+python3 tools/raphael/test-native-adreno-a640-compat.py
+```
+
+The test freezes genuine Rust plans for 32×16 RGBA8 and 1080×2340 BGRA8,
+checks the planner's cache actions, and runs the C++ encoder and Rust queue
+through an in-process transport that calls Sweet's replayed `externalMethod`.
+It checks PM4 and ring addresses, busy handles, truncated replies, deferred
+reclaim of all three BOs, and byte equality with the kernel 2D copy at matching
+addresses. C/C++ runs with ASan/UBSan; Rust uses normal debug checks. The
+hardware, ARM barriers, IOKit memory objects and completion remain simulated.
+No pixels were rendered. This is not linked into the Apple Metal frontend,
+and the existing NativeMetal host workflow still targets its older revision.
+
 ## Same-SoC source
 
 The latest inspected `UniXNU-andromeda` targets the Mi Mix 3 5G (SM8150 /
@@ -233,10 +283,8 @@ AIR-to-NIR/A740 backend and does not supply a finished NativeMetal A640 port.
 5. Treat integration with iOS clients and compositor as separate milestones.
    A successful compile or a device query is not evidence of rendering.
 
-The first code milestone is the kernel ABI v2 compatibility service, followed
-by a minimal A6xx shader/PM4 path. Implementing only the ABI or only adding
-`0x06040001` to the front end would create a device that advertises support
-without being able to render.
+The copy path exercises part of steps 1–3. It does not authorize changing
+the upstream supported-chip predicate or advertising a working renderer.
 
 ## Local build check
 

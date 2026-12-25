@@ -448,7 +448,22 @@ extern "C" int gate(unsigned fence, unsigned us, bool scanout, bool fresh) {
     print('PASS A640 display demand, PM fence recheck, coalescing, caps, sleep, rollback and downclock')
 
 
-def native_bo_test(tmp, cpp, gpu, fb, compiler, flags, repo):
+def build_copy_replay(upstream, tmp):
+    # Only upstream local crates. Keep the checkout read-only and avoid a Cargo registry fetch.
+    rustc = [os.environ.get('RUSTC', 'rustc'), '--edition=2024', '-L', str(tmp)]
+    for name, directory in [('native_metal_schema', 'schema/rust'), ('metal_plan', 'rust/metal-plan'),
+                            ('backend_xnu_adreno', 'rust/backend-xnu-adreno')]:
+        lib = tmp / f'lib{name}.rlib'
+        subprocess.run([*rustc, '--crate-type=rlib', '--crate-name=' + name,
+                        upstream / directory / 'src/lib.rs', '-o', lib], check=True)
+        rustc.extend(['--extern', name + '=' + str(lib)])
+    archive = tmp / 'liba640_copy_replay.a'
+    subprocess.run([*rustc, '--crate-type=staticlib', Path(__file__).with_name('a640-copy-plan.rs'),
+                    '-o', archive], check=True)
+    return archive
+
+
+def native_bo_test(tmp, cpp, gpu, fb, compiler, flags, repo, upstream):
     # Replay the ring producer as well as its caller. Replace ARM barriers only on the host.
     ring = gpu[gpu.index('#define CP_GPU_VA '):gpu.index('static vm_offset_t cp_memory;')]
     ring += gpu[gpu.index('static struct {', gpu.index('#define PTP_PAGES ')):gpu.index('static bool a630_kept;')]
@@ -493,15 +508,23 @@ def native_bo_test(tmp, cpp, gpu, fb, compiler, flags, repo):
     (tmp / 'sweet-bo.inc').write_text('\n'.join(code))
     binary = tmp / 'native-bo'
     test = Path(__file__).with_name('test-native-adreno-bo.cpp')
-    subprocess.run([compiler, *flags, '-I' + str(tmp), '-I' + str(repo / 'xnu/gpu-abi'),
-                    str(test), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True, timeout=20)
+    build = [compiler, *flags, '-I' + str(tmp), '-I' + str(repo / 'xnu/gpu-abi')]
+    libs = []
+    if upstream:
+        libs = [build_copy_replay(upstream, tmp), '-lpthread', '-ldl', '-lm']
+        backend = repo / 'native-metal/a640'
+        mesa = upstream / 'cpp/pm4-a740/third_party/mesa-registers/generated'
+        build.extend(['-std=c++20', '-DRAPHAEL_NM_A640', '-I' + str(backend),
+                      '-I' + str(upstream / 'schema/include'), '-isystem', str(mesa), backend / 'copy.cpp'])
+    subprocess.run([*build, str(test), *libs, '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], cwd=tmp, check=True, timeout=20)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--compiler', default=os.environ.get('CXX', 'c++'))
     ap.add_argument('--sanitize', action='store_true')
+    ap.add_argument('--native-metal', type=Path, help='also compile the upstream Rust planner and A640 copy backend')
     args = ap.parse_args()
     repo = Path(__file__).resolve().parents[2]
     checker = runpy.run_path(str(repo / 'tools/raphael/check-patch-series.py'))
@@ -546,7 +569,7 @@ def main():
         subprocess.run([str(binary)], check=True, timeout=30)
         stats_test(tmp, fb, (tmp / 'bsd/dev/sweet_fb.c').read_text(), args.compiler, args.sanitize)
         gpu = (tmp / 'bsd/dev/sweet_a630.c').read_text()
-        native_bo_test(tmp, cpp, gpu, fb, args.compiler, flags, repo)
+        native_bo_test(tmp, cpp, gpu, fb, args.compiler, flags, repo, args.native_metal)
         display_wait_test(tmp, fb, gpu, args.compiler, flags)
         return 0
 
