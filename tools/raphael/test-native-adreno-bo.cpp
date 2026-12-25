@@ -53,12 +53,32 @@ struct IOLock { bool held = false; } gpuLock, pidLock;
 static void IOLockLock(IOLock *p) { assert(!p->held); p->held = true; }
 static void IOLockUnlock(IOLock *p) { assert(p->held); p->held = false; }
 static void sweet_gpu_lock() { IOLockLock(&gpuLock); }
+static bool gpu_try_lock() { if (gpuLock.held) return false; sweet_gpu_lock(); return true; }
 static void sweet_gpu_unlock() { IOLockUnlock(&gpuLock); }
 #define IOMallocType(T) (assert(!gpuLock.held), static_cast<T *>(test_alloc(sizeof(T))))
 #define IOFreeType(p, T) do { assert(p); std::free(p); (p) = nullptr; } while (0)
 static int proc_selfpid() { return 42; }
-struct SweetSurface { void retain() { std::abort(); } void release() { std::abort(); } };
-struct IOMemoryMap { void unmap() { std::abort(); } void release() { std::abort(); } };
+constexpr uint32_t SWEET_FB_FORMAT_BGRA = 0x42475241;
+struct SweetSurface {
+    uint64_t poolPA;
+    uint32_t bytesPerRow, offset = 0, cpuWrites = 0, cpuWritesSeen = 0;
+    bool pooled = true;
+    uint8_t pixels[16 * 256]{};
+    uintptr_t kernelAddress() { return reinterpret_cast<uintptr_t>(pixels); }
+    unsigned refs = 1, holds = 0, width = 32, height = 16, pixelFormat = SWEET_FB_FORMAT_BGRA;
+    unsigned bytesPerElement = 4, elementWidth = 1, elementHeight = 1, planeCount = 1;
+    uint32_t gpuBlits = 1, gpuBlitsSeen = 0, allocSize = sizeof(pixels), wrapDelta = 0;
+    size_t getLength() const { return sizeof(pixels); }
+    SweetSurface *memory = this;
+    void retain() { assert(refs); ++refs; }
+    void release() { assert(refs > 1); --refs; }
+};
+struct IOMemoryMap {
+    uint8_t pixels[16 * 320]{};
+    uintptr_t getVirtualAddress() { return reinterpret_cast<uintptr_t>(pixels); }
+    void unmap() { std::abort(); }
+    void release() { std::abort(); }
+};
 static unsigned live;
 struct IOMemoryDescriptor {
     std::vector<uint8_t> storage;
@@ -213,14 +233,124 @@ static void pte_wr(vm_offset_t slot, unsigned off, uint64_t value) {
     assert(pages.erase(pteVa) == 1 && a630_dev.bytes_mapped >= 4096);
     pte = 0;
 }
+alignas(16384) static uint32_t blitWords[16384 / 4];
+static bool dma_alloc(vm_size_t bytes, vm_offset_t *va, uint64_t *pa) {
+    assert(gpuLock.held && bytes == sizeof(blitWords));
+    *va = reinterpret_cast<uintptr_t>(blitWords);
+    *pa = 0x20000000;
+    return true;
+}
 
 // Permit the initial submit traces, but no lost ranges or invalid IB diagnostics.
 static void trace(const char *format, ...) {
-    assert(std::strstr(format, "SWEET GPU: submit %u:") || (fault && std::strstr(format, "SMMU CB%u FAULT")));
+    assert(std::strstr(format, "SWEET GPU: submit %u:") || std::strstr(format, "SWEET GPU: scan-out blits on") ||
+           (fault && std::strstr(format, "SMMU CB%u FAULT")));
 }
 #define printf trace
 #include "sweet-bo.inc"
 #undef printf
+
+static bool sweet_board_raphael() { return board.a640; }
+static bool sweet_lowpool_cacheable() { return false; }
+static std::function<void()> duringSync;
+static void sweet_dma_sync_va(const void *, size_t) { assert(duringSync); duringSync(); }
+static bool sweet_lowpool_window(uint64_t *, uint64_t *) { std::abort(); }
+static uint64_t sweet_lowpool_scanbuf(uint32_t, IOMemoryMap **) { std::abort(); }
+struct sweet_fb_trace_rec { uint64_t done; };
+static sweet_fb_trace_rec *sweet_fb_trace_of(uint32_t) { return nullptr; }
+static void IODelay(unsigned us) { now += us * NSEC_PER_USEC; }
+static void sweet_hold(SweetSurface *s, bool on) {
+    if (on) ++s->holds;
+    else { assert(s->holds); --s->holds; }
+}
+struct sweet_scan_frame { uint32_t iova, stride, src_x, src_y, src_w, src_h, dst_x, dst_y, dst_w, dst_h; };
+static unsigned shows;
+static int sweet_scanout_init(unsigned, unsigned, unsigned, unsigned) { return 0; }
+static int sweet_scanout_show(const sweet_scan_frame *f) {
+    assert(f->iova == 0x60000000 && f->src_w == 32 && f->src_h == 16);
+    ++shows;
+    return 0;
+}
+static unsigned sweet_scanout_flush_bits() { return 1; }
+struct AppleCLCD {
+    unsigned scans = 0;
+    struct Timer { void setTimeoutUS(unsigned us) { assert(us == 250 || us == 50000); } } timer, *fSwapTimer = &timer;
+    bool fScanGpu = true, fScanGpuWin = true, fScanGpuOff = false, fScanForeign = false, fScanFront = false;
+    bool fScanFailed = false, fScanBlitExpired = false;
+    SweetSurface *fScanBlitSource = nullptr;
+    uint32_t fCurEpoch = sweet_gpu_display_epoch();
+    uint32_t fLogicalW = 32, fLogicalH = 16, fScanStride = 320, fPendFence = 0, fSwapDone = 0, fCurSwapID = 1;
+    uint32_t fLastFlush = 0, fScanBlitFence = 0, fScanBlitId = 0, fScanBlitEpoch = 0, fShotId = 0;
+    uint32_t fScanGpuRest = 0, fScanGpuFails = 0, fZcFrames = 0;
+    bool fScanoutOn = false, fScanoutTried = false, fZcFront = false;
+    unsigned fPhys = 0, fRowBytes = 256, fWidth = 32, fHeight = 16, fScale = 1;
+    unsigned fScaleXNum = 1, fScaleXDen = 1, fScaleYNum = 1, fScaleYDen = 1;
+    int fPadX = 0, fPadY = 0;
+    uint32_t fScanoutPin[2]{}, fSwapScanID = 0, fZcCount = 0, fScanoutFrames = 0;
+    SweetSurface *fZcHeld[4]{};
+    std::function<void()> duringMapping;
+    bool zcDecline(unsigned, const char *, unsigned) { return false; }
+    unsigned scanoutIova(SweetSurface *) { if (duringMapping) duringMapping(); return 0x60000000; }
+    bool scanoutPresent(SweetSurface *, uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+    uint64_t fScanBlitAbs = 0, fScanPA[3]{};
+    int fScanBlitT = -1, fScanQueued = -1, fScanPanel = -1;
+    IOMemoryMap storage[3], *fScanMap[3] = {storage, storage + 1, storage + 2};
+    struct {
+        uint64_t scanGpuFallbacks, scanGpuLate, gpuDrops, scanGpuWaitMaxAbs, coalesced, scanGpuCopies,
+                 scanCopies, scanCopyAbs, scanCopyMaxAbs, zc, scanGpuSubmitFails;
+    } fSt{};
+    void zcPoll() {}
+    bool latchedNow() { return true; }
+    void waitLatch() { std::abort(); }
+    void scanAddr(uint32_t pa, uint32_t pitch, bool) { assert(pa && pitch == fScanStride); ++scans; }
+    void scanBlitPoll();
+    bool scanCopyPresent(SweetSurface *, uint32_t);
+};
+#include "sweet-scan.inc"
+
+// Decode the real IB selected by CP_INDIRECT_BUFFER, independently of pkt4/pkt7.
+static void checkScanPackets(bool a640) {
+    assert(published.size() == 13 && published[5] == blit_ib_iova && !published[6]);
+    const uint32_t words = published[7];
+    assert(words && words * 4 <= BLIT_IB_SLOT - 16);
+    std::map<uint32_t, uint32_t> regs;
+    std::vector<uint32_t> eco;
+    bool marker = false, copied = false, flushed = false;
+    for (uint32_t i = 0; i < words;) {
+        const uint32_t header = blitWords[i++], type = header >> 28;
+        assert(type == 4 || type == 7);
+        const uint32_t len = header & (type == 4 ? 0x7f : 0x7fff);
+        assert(len <= words - i && __builtin_parity(header & (type == 4 ? 0xff : 0xffff)));
+        if (type == 4) {
+            const uint32_t reg = (header >> 8) & 0x3ffff;
+            assert(__builtin_parity(reg | ((header >> 27 & 1) << 18)));
+            for (unsigned k = 0; k < len; ++k) regs[reg + k] = blitWords[i + k];
+            if (reg == 0x8e04) eco.push_back(regs.at(reg));
+        } else {
+            const unsigned opcode = (header >> 16) & 0x7f;
+            assert(__builtin_parity((header >> 16) & 0xff));
+            if (opcode == 0x65) {
+                assert(len == 1 && blitWords[i] == 12 && !copied);
+                marker = true;
+            } else if (opcode == 44) {
+                assert(!copied && marker == a640 && len == 1 && blitWords[i] == 3);
+                assert(regs.at(0x8e04) == (a640 ? 0x04100000u : 0x05100000u));
+                assert(regs.at(0x8e07) == 0x10000000 && regs.at(0x8c00) == regs.at(0x8400));
+                assert(regs.at(0x8c00) == (a640 ? 0x00f03000u : 0x10f03000u));
+                assert(regs.at(0xb4c1) == (32 | (16 << 15)) && regs.at(0x8406) == (31 | (15 << 16)));
+                assert(regs.at(0xb4c2) == blit_win_iova && regs.at(0x8c18) == blit_win_iova + 0x20000);
+                assert(regs.at(0xb4c3) == 0 && regs.at(0x8c19) == 0);
+                assert((regs.at(0xb4c4) >> 9) * 64 == 256 && regs.at(0x8c1a) * 64 == 320);
+                copied = true;
+            } else if (opcode == 0x46 && len == 4) {
+                assert(copied && blitWords[i] == 0x1d && blitWords[i + 1] == blit_ib_iova + BLIT_IB_SLOT - 16);
+                flushed = true;
+            }
+        }
+        i += len;
+    }
+    assert(flushed && eco.size() == (a640 ? 1u : 2u) && (a640 || eco.back() == 0));
+}
 
 IOReturn SweetAdrenoUserClient::cpuPrep(sweet_msm_gem_cpu_prep *) { std::abort(); }
 IOReturn SweetAdrenoUserClient::submit(sweet_msm_gem_submit *) { std::abort(); }
@@ -650,6 +780,112 @@ int main() {
     assert(!live && pages.empty() && !pendingCall && !a630_dev.bytes_mapped);
     assert(gvm_nfree == 1 && gvm_free[0].start == GVM_BASE && gvm_free[0].size == GVM_END - GVM_BASE);
     std::puts("PASS Native reclaim: close timeout, TLB retry, two clients, CP wrap, lost and recovered epochs, chunked unmap");
+    // Display IB slots share the CP with Native jobs; filling all sixteen must not overwrite slot 0.
+    constexpr uint64_t pool = 0x30000000ull;
+    assert(!sweet_gpu_blit_window(0xfffff000, 0x2000) && pages.empty());
+    failSync = 1;
+    assert(!sweet_gpu_blit_window(pool, 0x40000) && !failSync && pages.empty());
+    assert(sweet_gpu_blit_window(pool, 0x40000));
+    assert(!sweet_gpu_blit_window(pool + 0x1000, 0x40000));
+    display_epoch = epoch;
+    uint32_t generation = sweet_gpu_display_epoch();
+    auto blit = [&](unsigned w) { return sweet_gpu_blit(pool, 256, pool + 0x20000, 320, w, 16, &generation); };
+    assert(!blit(65) && !sweet_gpu_blit(pool, 256, pool + 64, 320, 32, 16, &generation));
+    assert(!sweet_gpu_blit(UINT64_MAX - 63, 256, pool, 320, 32, 16, &generation));
+    assert(!sweet_gpu_blit(pool, 256, pool + 0x40000 - 64, 320, 32, 16, &generation));
+    issued = completed = UINT32_MAX - 8;
+    const uint32_t firstBlit = blit(32);
+    assert(firstBlit && generation == epoch);
+    checkScanPackets(true);
+    for (unsigned n = 1; n < 16; ++n) assert(blit(32 + n));
+    const auto snapshot = std::vector<uint32_t>(blitWords, blitWords + sizeof(blitWords) / 4);
+    const auto lastBlit = issued;
+    assert(!blit(64) && issued == lastBlit && !std::memcmp(snapshot.data(), blitWords, sizeof(blitWords)));
+    completed = firstBlit;
+    board.a640 = false;
+    assert(blit(32));
+    checkScanPackets(false);
+    board.a640 = true;
+    assert(!blit(64)); // slot 1 is still pending
+    completed = issued;
+    assert(blit(64));
+    completed = issued;
+    const auto freeSlot = blit_slot;
+    const auto beforeFull = now;
+    ringFull = true;
+    assert(!blit(32) && now == beforeFull && blit_slot == freeSlot && !a630_dev.lost);
+    ringFull = false;
+    a630_awake = false;
+    assert(!blit(32) && blit_slot == freeSlot);
+    a630_awake = true;
+    sweet_gpu_lock();
+    assert(!blit(32) && !sweet_gpu_display_status(issued, epoch) && gpuLock.held);
+    sweet_gpu_unlock();
+
+    SweetSurface src{pool, 256};
+    src.pixels[0] = 0x5a;
+    AppleCLCD fb{};
+    // A newer draw arrived after swap's original fence, but has not reached DRAM yet.
+    fb.duringMapping = [] { ++issued; };
+    const uint64_t entered = now;
+    assert(!fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16));
+    assert(!shows && !fb.fZcCount && !src.holds && now == entered && !fb.fScanoutPin[0]);
+    fb.duringMapping = {};
+    completed = issued;
+    src.wrapDelta = 16;
+    assert(!fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16) && !src.holds);
+    src.wrapDelta = 0;
+    src.cpuWrites++;
+    duringSync = [] { ++issued; };
+    assert(!fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16) && !src.holds && !shows);
+    duringSync = {};
+    completed = issued;
+    ++epoch; // recovery wrote the completion word, but invalidated the pending draw
+    assert(!fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16) && !src.holds && !shows);
+    assert(!blit(32));
+    display_epoch = epoch;
+    fb.fCurEpoch = sweet_gpu_display_epoch();
+    ++src.gpuBlits;
+    assert(fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16));
+    assert(shows == 1 && fb.fZcCount == 1 && src.holds == 1 && fb.fShotId == 98);
+    sweet_hold(fb.fZcHeld[--fb.fZcCount], false);
+    std::puts("PASS A640 direct scan: late draw during map or sync, reset, short mapping, balanced holds and successful scan");
+    for (unsigned i = 0; i < 3; ++i) fb.fScanPA[i] = pool + 0x20000 + i * 8192;
+    assert(fb.scanCopyPresent(&src, 99) && fb.fScanBlitT == 0 && !fb.scans);
+    assert(src.refs == 2 && src.holds == 1 && !fb.scanCopyPresent(&src, 100));
+    now += NSEC_PER_SEC;
+    fb.scanBlitPoll();
+    fb.scanBlitPoll();
+    assert(!fb.scans && fb.fSt.scanGpuLate == 1 && fb.fScanBlitT == 0);
+    fb.fScanGpuRest = 1;
+    assert(!fb.scanCopyPresent(&src, 100) && !fb.storage[0].pixels[0] && src.holds == 1);
+    fb.fScanGpuRest = 0;
+    completed = issued;
+    fb.scanBlitPoll();
+    assert(!fb.scans && fb.fScanBlitT < 0 && src.refs == 1 && !src.holds);
+    assert(fb.scanCopyPresent(&src, 101));
+    ++epoch;
+    completed = issued;
+    a630_dev.lost = true;
+    fb.scanBlitPoll();
+    assert(!fb.scans && fb.fScanBlitT >= 0 && src.holds == 1);
+    a630_dev.lost = false;
+    fb.scanBlitPoll();
+    assert(!fb.scans && fb.fScanBlitT < 0 && fb.fSt.gpuDrops == 2);
+    assert(!fb.scanCopyPresent(&src, 102) && !fb.scans && !src.holds);
+    display_epoch = epoch;
+    fb.fCurEpoch = sweet_gpu_display_epoch();
+    assert(fb.scanCopyPresent(&src, 102));
+    completed = issued;
+    sweet_gpu_lock();
+    fb.scanBlitPoll();
+    assert(!fb.scans && gpuLock.held && src.holds == 1);
+    sweet_gpu_unlock();
+    fb.scanBlitPoll();
+    assert(fb.scans == 1 && fb.fShotId == 102 && src.refs == 1 && !src.holds);
+    fb.fScanGpuRest = 1;
+    assert(fb.scanCopyPresent(&src, 103) && fb.scans == 2 && fb.storage[1].pixels[0] == 0x5a);
+    std::puts("PASS A640 RGBA8: PM4 decode, slot wrap, A630 control, timeout, recovery, scan-out and CPU fallback");
     // Failed recovery after a full ring must not publish a ticket or advance WPTR.
     const auto before = hwWptr;
     const uint64_t va = GVM_BASE;

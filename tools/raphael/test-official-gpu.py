@@ -145,10 +145,11 @@ static void surface_tests() {
 }
 static void initialization_tests() {
     unsigned cases = 0;
-    for (int early : {0, 1}) for (int scanout : {0, 1})
+    for (int early : {0, 1}) for (int scanout : {0, 1}) for (int copy : {0, 1, 2})
     for (int ss : {-1, 0, 1}) for (int va : {-1, 0, 1})
     for (int official : {-1, 0, 1}) for (int depth : {-1, 0, 1, 2}) {
         boot_args.clear();
+        boot_args["sweetfb_scancopy"] = copy;
         if (ss != -1) boot_args["sweetfb_swapsync"] = ss;
         if (va != -1) boot_args["sweetfb_vsyncalign"] = va;
         if (official != -1) boot_args["sweetfb_officiallatch"] = official;
@@ -159,6 +160,8 @@ static void initialization_tests() {
         const bool expected_sync = early && (ss == -1 ? !scanout : ss != 0);
         const bool expected_align = early && (expected_sync || scanout) && va != 0;
         assert(fb.fSwapSync == expected_sync);
+        assert(fb.fScanCopy == (early && !scanout && copy));
+        assert(fb.fScanGpu == (early && !scanout && copy == 2));
         assert(fb.fVsyncAlign == expected_align);
         assert(fb.fOfficialLatch == (official != 0));
         assert(fb.fSwapDepth == (depth == -1 || depth > 1 ? 2u : 1u));
@@ -175,14 +178,14 @@ static void initialization_tests() {
         assert(fb.phase_calls == (expected_align ? 1u : 0u));
         if (expected_align) assert(fb.fPhaseAbs == clock_now - poll / 2);
         fb.swapTimerFailed();
-        assert(!fb.fEarly && !fb.fVsyncAlign && fb.fSwapTimer == nullptr);
+        assert(!fb.fEarly && !fb.fVsyncAlign && !fb.fScanGpu && fb.fSwapTimer == nullptr);
         const uint64_t failed_at = clock_now;
         assert(fb.swapWaitInner(9) == kIOReturnSuccess && clock_now == failed_at);
         assert(unexpected_calls == 0 && fb.fSt.swapWaits == 0);
         ++cases;
     }
-    assert(cases == 432);
-    std::puts("PASS actual pacing initialization: 432 argument combinations, phase gates, immediate SwapWait preserved");
+    assert(cases == 1296);
+    std::puts("PASS actual pacing initialization: 1296 argument combinations, direct scan vs copy, phase gates, timer failure");
 }
 static void latch_tests() {
     boot_args.clear();
@@ -445,7 +448,7 @@ extern "C" int gate(unsigned fence, unsigned us, bool scanout, bool fresh) {
     print('PASS A640 display demand, PM fence recheck, coalescing, caps, sleep, rollback and downclock')
 
 
-def native_bo_test(tmp, cpp, gpu, compiler, flags, repo):
+def native_bo_test(tmp, cpp, gpu, fb, compiler, flags, repo):
     # Replay the ring producer as well as its caller. Replace ARM barriers only on the host.
     ring = gpu[gpu.index('#define CP_GPU_VA '):gpu.index('static vm_offset_t cp_memory;')]
     ring += gpu[gpu.index('static struct {', gpu.index('#define PTP_PAGES ')):gpu.index('static bool a630_kept;')]
@@ -462,10 +465,15 @@ def native_bo_test(tmp, cpp, gpu, compiler, flags, repo):
         code.append(method(gpu, fn))
     for fn in ('static uint32_t\npm4_parity(', 'static uint32_t\npkt7(', 'static void\nring_emit(',
                'static void\nring_flush(', 'static void\nring_time(', 'uint32_t\nsweet_gpu_fence_last(',
-               'bool\nsweet_gpu_fence_done(', 'bool\nsweet_gpu_check_fault(',
-               'void\nsweet_gpu_mark_lost(', 'uint32_t\nsweet_gpu_submit('):
+               'uint32_t\nsweet_gpu_fence_snapshot(', 'bool\nsweet_gpu_fence_done(', 'bool\nsweet_gpu_fence_passed(', 'bool\nsweet_gpu_check_fault(',
+               'void\nsweet_gpu_mark_lost(', 'static uint32_t\ngpu_submit_ibs(', 'uint32_t\nsweet_gpu_submit('):
         code.append(method(gpu, fn).replace('__asm__ volatile ("dsb sy" ::: "memory");', '')
                                    .replace('__asm__ volatile ("dmb oshld" ::: "memory");', ''))
+    blit = gpu[gpu.index('#define A6XX_RB_2D_BLIT_CNTL '):gpu.index('/*\n * Stage 8 keep-up:')]
+    code.append(blit.replace('__asm__ volatile ("dsb sy" ::: "memory");', ''))
+    (tmp / 'sweet-scan.inc').write_text(method(fb, 'bool\nAppleCLCD::scanoutPresent(') + '\n' +
+                                        method(fb, 'void\nAppleCLCD::scanBlitPoll(') + '\n' +
+                                        method(fb, 'bool\nAppleCLCD::scanCopyPresent('))
     assert 'native_reclaim_init();' in method(cpp, 'extern "C" void\nSweetAdrenoPublish(')
     for fn in ('static bool\nnative_ticket_done(', 'static void\nnative_schedule_reclaim(',
                'static void\nnative_append_reclaim(', 'static void\nnative_defer(',
@@ -538,7 +546,7 @@ def main():
         subprocess.run([str(binary)], check=True, timeout=30)
         stats_test(tmp, fb, (tmp / 'bsd/dev/sweet_fb.c').read_text(), args.compiler, args.sanitize)
         gpu = (tmp / 'bsd/dev/sweet_a630.c').read_text()
-        native_bo_test(tmp, cpp, gpu, args.compiler, flags, repo)
+        native_bo_test(tmp, cpp, gpu, fb, args.compiler, flags, repo)
         display_wait_test(tmp, fb, gpu, args.compiler, flags)
         return 0
 

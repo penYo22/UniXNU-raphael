@@ -52,6 +52,12 @@ static bool sweet_lowpool_cacheable() { return false; }
 static void sweet_dma_sync_va(const void *, size_t) {}
 static unsigned panel_calls;
 static int panel_error;
+static int display_status = 1;
+[[maybe_unused]] static bool sweet_board_raphael() { return true; }
+[[maybe_unused]] static int sweet_gpu_display_status(uint32_t fence, uint32_t epoch) {
+    check(!fence && epoch == 7, "CPU read must check the latest draw against this frame's epoch");
+    return display_status;
+}
 static int sweet_scanout_panel() { ++panel_calls; return panel_error; }
 static uint32_t sweet_scanout_flush_bits() { return 0x20001; }
 static void IOLog(const char *, ...) {}
@@ -71,6 +77,9 @@ public:
     int fScale = 2, fOffX = 0, fOffY = 0;
     bool fZc = true, fEmptyBlackArmed = true, fFlip = false, fHw = false;
     bool fScanout = true, fScanoutOn = true, fZcFront = true, fHudReady = false;
+    bool fScanCopy = false, fScanBlitExpired = false;
+    int fScanBlitT = -1;
+    uint32_t fCurEpoch = 7;
     bool scaled_ok = true, scanned = false;
     uint32_t storage[4] = {9, 9, 9, 9};
     uintptr_t fPixels = reinterpret_cast<uintptr_t>(storage), fDraw = 0, fBufVA[3] = {};
@@ -79,7 +88,7 @@ public:
     uint64_t fHudDrawAbs = 0, fHudCopyMaxAbs = 0;
     struct Stats {
         uint64_t emptySwaps = 0, emptyKept = 0, latchWaitAbs = 0, cleanAbs = 0;
-        uint64_t cleans = 0, copy = 0, copyAbs = 0, copyMaxAbs = 0;
+        uint64_t cleans = 0, copy = 0, copyAbs = 0, copyMaxAbs = 0, gpuDrops = 0;
     } fSt;
     void quietConsole() {}
     bool zcPresent(const uint8_t *, uint32_t) { return scanned; }
@@ -101,6 +110,16 @@ static void fallback_tests() {
     put32(rec, 0x54, 1);
     put32(rec, 0x104, 1);
     put32(rec, 0xcc, 2); put32(rec, 0xd0, 2);
+#ifdef CHECK_DISPLAY_EPOCH
+    for (int status = -1; status <= 0; ++status) {
+        AppleCLCD fb; panel_calls = 0; fb.fScale = 0; display_status = status;
+        fb.present(rec);
+        check(!panel_calls && !fb.fCopyFrames && fb.fSt.gpuDrops == 1 && fb.storage[0] == 9,
+              "refused scanout must never copy a reset or pending draw on the CPU");
+    }
+    display_status = 1;
+    std::puts("PASS: CPU fallback keeps the previous frame on late draws and lost epochs");
+#endif
     {
         AppleCLCD fb; panel_calls = 0; panel_error = 0;
         fb.present(rec);
@@ -164,6 +183,7 @@ VSYNC_FIXTURE = r'''
 constexpr unsigned SWEET_FB_SWAP_REC_SIZE = 0x46c;
 struct Queue {
     unsigned fFlushTicks = 2, fence = 0, releases = 0, displayed = 0, calls = 0;
+    uint32_t fPendEpoch = 8, fCurEpoch = 0;
     bool fDirty = true;
     int fLock = 0;
     uint8_t fPending[SWEET_FB_SWAP_REC_SIZE] = {7}, fVsyncRec[SWEET_FB_SWAP_REC_SIZE] = {};
@@ -200,6 +220,9 @@ static void queue_tests() {
     queue_tick(&q, 10);
     check(!q.fDirty && !q.fPendHold[0] && q.releases == 2 && q.displayed == 8,
           "present the next ready frame without retaining or releasing it twice");
+#ifdef CHECK_DISPLAY_EPOCH
+    check(q.fCurEpoch == q.fPendEpoch, "vsync must consume the generation of the pending frame");
+#endif
     std::puts("PASS: vsync expires a swap once, never redisplays it, and presents its successor");
 }
 '''
@@ -283,6 +306,8 @@ def main():
                        "uint64_t began, uint32_t delay, uint32_t period, bool aligned) {\n    "
                        + invocation + "\n}\n")
         harness = HARNESS.replace("// IMPLEMENTATION", helper + present)
+        if args.through is None or args.through >= 311:
+            harness = '#define CHECK_DISPLAY_EPOCH\n' + harness
         if args.through is None or args.through >= 299:
             vsync = source.split("AppleCLCD::vsyncFired(OSObject *owner", 1)[1]
             queue = vsync.split("\n\t\treturn;\n\t}\n", 1)[1].split("\n\tif (fb->fZc)", 1)[0]

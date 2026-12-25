@@ -3,7 +3,8 @@
 Status: the Sweet user client handles the NTNL probe, `QUERY`, `GET_DEVICE_INFO`,
 `GetStatus`, `GetTimestamp`, `CreateQueue`, `CloseQueue`, `BoAlloc`, `BoMap`,
 `BoCpuMap`, `BoCpuUnmap` and `BoFree`. The offline 0310 candidate adds
-single-ring `Submit`, `WaitFence` and deferred Native mapping reclaim.
+single-ring `Submit`, `WaitFence` and deferred Native mapping reclaim. Patch
+0311 protects direct scanout and adds A640 state for the optional 2D copy.
 Imports, manifests and the A640 shader/PM4
 backend are still missing. No device test is claimed.
 The original host-build and research revisions are:
@@ -161,6 +162,39 @@ execute the IBs. Sweet still shares GPU addresses between clients;
 range checks cannot validate indirect resource references or A6xx commands.
 Keep this candidate separate from device builds pending isolation and command
 validation.
+
+## 0311: direct scanout and the optional framebuffer copy
+
+`sweetfb_scanout=1` directly maps the surface for the display. It takes priority
+over `sweetfb_scancopy=2` and must not inherit its same-ring gate bypass. A
+swap carries the recovery epoch through both the pending and late-present
+slots. A successful GPU restart publishes a new epoch; a failed restart cannot
+authorize reuse. Raphael rechecks the latest draw before cache maintenance and
+before handing the surface to the display. The old 800 × 20 µs wait could
+expire and still present a partial frame. A refused direct scan also rechecks
+before the generic CPU fallback reads the source. Wrapped memory includes its
+first-page offset in the display IOVA and in the mapped-length check.
+
+The optional low-pool copy uses Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`
+(`freedreno_devices.py`, `fd6_blitter.cc`, `fd6_emit.h` and `fd6_emit.cc`).
+Both boards have two CCUs. A640 uses `RM6_BLIT2DSCALE`, RGBA8 control
+`0x00f03000` without LINEAR_YUV and `RB_DBG_ECO_CNTL=0x04100000` throughout;
+A630 keeps the previous packets. Each of 16 command slots has a CP ticket
+and epoch. The framebuffer keeps one outstanding copy, holds its source and
+does not hand its destination to the CPU or display before retirement. After
+one second the frame expires and polling slows until completion or a successful
+reset. A busy GPU mutex, sleeping device or full ring does not cause the
+display copy to wait for room or wake the GPU. The initial pool mapping is
+still synchronous. Failure to install the swap timer disables asynchronous copies.
+
+`test-official-gpu.py` replays the actual direct and copy presentation methods,
+injecting draws during mapping and cache maintenance. It checks 1,296 startup
+combinations, packet fields, slot reuse across CP wrap, active source holds,
+reset and loss. `test-fb-deadlines.py` exercises the separate CPU fallback and
+vsync handoff. These tests simulate completion and the display. The global
+fence is conservative and is not a per-surface producer fence: it can defer
+an unrelated frame, and cannot cover a producer that starts after the last
+check. This does not establish the cause of the earlier black blocks.
 
 The pinned NativeAdreno v2 wire header is mirrored at
 `xnu/gpu-abi/native_adreno_abi_v2.h` from UniXNU/Adreno740
