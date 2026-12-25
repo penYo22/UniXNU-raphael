@@ -457,7 +457,8 @@ def native_bo_test(tmp, cpp, gpu, compiler, flags, repo):
     code.append(next(line for line in gpu.splitlines() if line.startswith('const uint64_t sweet_gpu_uche_trap_base =')))
     for fn in ('uint64_t\nsweet_gpu_fence_ticket(', 'static void\ngpu_next_fence(',
                'bool\nsweet_gpu_ready(', 'bool\nsweet_gpu_param(', 'bool\nsweet_gpu_iova_alloc(',
-               'bool\nsweet_gpu_iova_reserve(', 'void\nsweet_gpu_iova_free('):
+               'bool\nsweet_gpu_iova_reserve(', 'void\nsweet_gpu_iova_free(',
+               'static bool\ngvm_tlb_flush(', 'bool\nsweet_gpu_vm_flush(', 'bool\nsweet_gpu_vm_unmap('):
         code.append(method(gpu, fn))
     for fn in ('static uint32_t\npm4_parity(', 'static uint32_t\npkt7(', 'static void\nring_emit(',
                'static void\nring_flush(', 'static void\nring_time(', 'uint32_t\nsweet_gpu_fence_last(',
@@ -465,13 +466,17 @@ def native_bo_test(tmp, cpp, gpu, compiler, flags, repo):
                'void\nsweet_gpu_mark_lost(', 'uint32_t\nsweet_gpu_submit('):
         code.append(method(gpu, fn).replace('__asm__ volatile ("dsb sy" ::: "memory");', '')
                                    .replace('__asm__ volatile ("dmb oshld" ::: "memory");', ''))
-    for fn in ('bool\nSweetAdrenoUserClient::initWithTask(', 'void\nSweetAdrenoUserClient::free()',
+    assert 'native_reclaim_init();' in method(cpp, 'extern "C" void\nSweetAdrenoPublish(')
+    for fn in ('static bool\nnative_ticket_done(', 'static void\nnative_schedule_reclaim(',
+               'static void\nnative_append_reclaim(', 'static void\nnative_defer(',
+               'static void\nnative_reclaim(', 'static void\nnative_reclaim_init(',
+               'bool\nSweetAdrenoUserClient::initWithTask(', 'void\nSweetAdrenoUserClient::free()',
                'IOReturn\nSweetAdrenoUserClient::clientClose(', 'struct sweet_gem *\nSweetAdrenoUserClient::gem(',
                'struct sweet_gem *\nSweetAdrenoUserClient::nativeGem(', 'IOReturn\nSweetAdrenoUserClient::clientMemoryForType(',
                'void\nSweetAdrenoUserClient::releaseGem(', 'IOReturn\nSweetAdrenoUserClient::mapGem(',
                'IOReturn\nSweetAdrenoUserClient::gemNew(', 'IOReturn\nSweetAdrenoUserClient::gemInfo(',
                'static IOReturn\nadreno_out(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Queue(',
-               'bool\nSweetAdrenoUserClient::waitFence(', 'static bool\nnative_ticket_done(',
+               'bool\nSweetAdrenoUserClient::waitFence(',
                'bool\nSweetAdrenoUserClient::nativeBusy(',
                'IOReturn\nSweetAdrenoUserClient::nativeWait(', 'IOReturn\nSweetAdrenoUserClient::nativeSubmit(',
                'IOReturn\nSweetAdrenoUserClient::nativeV2Cpu(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Bo(',

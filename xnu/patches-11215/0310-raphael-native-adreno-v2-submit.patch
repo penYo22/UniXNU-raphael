@@ -1,11 +1,12 @@
 raphael: offline A640 NativeAdreno single-ring submit and wait candidate
 
 Extend CP tickets across wrap, keep exact per-connection completion ranges,
-and exclude legacy mappings during Native work. Recheck the recovery epoch
-before retaining mapped pages on close. No imports or manifests.
+and exclude legacy mappings during Native work. Preallocate Native teardown
+records and retire timed-out mappings only after CP and SMMU completion.
+No imports, manifests or A6xx rendering backend.
 
 diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
-index 6814d69..80f01e9 100644
+index 6814d69..77deeed 100644
 --- a/bsd/dev/sweet_a630.c
 +++ b/bsd/dev/sweet_a630.c
 @@ -3452,4 +3452,5 @@ static struct {
@@ -14,7 +15,48 @@ index 6814d69..80f01e9 100644
 +	uint32_t seq_wraps;     /* high word for Native tickets; CP and ABI1 still use seqno */
  	uint32_t submissions, hangs;
  	uint64_t bytes_mapped;
-@@ -3774,4 +3775,21 @@ sweet_gpu_fence_last(void)
+@@ -3546,5 +3547,5 @@ gvm_slot(uint64_t iova, bool create)
+ }
+ 
+-static void
++static bool
+ gvm_tlb_flush(void)
+ {
+@@ -3552,5 +3553,5 @@ gvm_tlb_flush(void)
+ 
+ 	gpu_wr(b, SMMU_CB_TLBIALL, 0);
+-	(void)smmu_sync(b, SMMU_CB_TLBSYNC, SMMU_CB_TLBSTATUS);
++	return smmu_sync(b, SMMU_CB_TLBSYNC, SMMU_CB_TLBSTATUS);
+ }
+ 
+@@ -3664,10 +3665,8 @@ sweet_gpu_vm_map(uint64_t iova, uint64_t pa, bool readonly)
+ 
+ /* Invalidate the context's TLB after a batch of map calls (walks may be cached for tables that were still empty). */
+-void
++bool
+ sweet_gpu_vm_flush(void)
+ {
+-	if (a630_dev.ready) {
+-		gvm_tlb_flush();
+-	}
++	return a630_dev.ready && gvm_tlb_flush();
+ }
+ 
+@@ -3706,5 +3705,5 @@ sweet_gpu_check_fault(void)
+ 
+ /* Clear the pages of [iova, iova+size) and invalidate the context's TLB. */
+-void
++bool
+ sweet_gpu_vm_unmap(uint64_t iova, uint64_t size)
+ {
+@@ -3716,5 +3715,5 @@ sweet_gpu_vm_unmap(uint64_t iova, uint64_t size)
+ 		}
+ 	}
+-	gvm_tlb_flush();
++	return gvm_tlb_flush();
+ }
+ 
+@@ -3774,4 +3773,21 @@ sweet_gpu_fence_last(void)
  }
  
 +/* All ring users advance this counter, including display blits. GPU lock held. */
@@ -36,7 +78,7 @@ index 6814d69..80f01e9 100644
 +
  /*
   * 0229: the framebuffer's scan-out gate. A compositor that commits its GPU work and swaps at once (QuartzCore's render
-@@ -3944,6 +3962,6 @@ sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned co
+@@ -3944,6 +3960,6 @@ sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned co
  			const uint64_t va = ib_iova[i];
  			const uint32_t dw = ib_dwords[i];
 -			const bool addr_ok = va >= GVM_BASE && va < GVM_END && (va & 0xfff) == 0;
@@ -45,7 +87,7 @@ index 6814d69..80f01e9 100644
 +			const bool len_ok = dw != 0 && dw < (1u << 20);
  			if (addr_ok && len_ok) {
  				continue;
-@@ -3994,7 +4012,5 @@ sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned co
+@@ -3994,7 +4010,5 @@ sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned co
  		return 0;
  	}
 -	if (++a630_dev.seqno == 0) {
@@ -54,30 +96,45 @@ index 6814d69..80f01e9 100644
 +	gpu_next_fence();
  	if (a630_stamps) {
  		ring_time(a630_dev.seqno, 0);
-@@ -4224,4 +4240,5 @@ gpu_keep_up(void)
+@@ -4224,4 +4238,5 @@ gpu_keep_up(void)
  	*(volatile uint32_t *)(cp_memory + SCRATCH_OFF + SCRATCH_FENCE) = 0;
  	a630_dev.seqno = 0;
 +	a630_dev.seq_wraps = 0;
  	a630_dev.ready = true;
  	a630_awake = true;
 diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
-index 7185e46..08374d5 100644
+index 7185e46..0be13ee 100644
 --- a/iokit/Kernel/arm/SweetAdreno.cpp
 +++ b/iokit/Kernel/arm/SweetAdreno.cpp
-@@ -59,4 +59,5 @@ uint32_t sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, un
+@@ -32,4 +32,5 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <kern/clock.h>
++#include <kern/thread_call.h>
+ #include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
+@@ -49,6 +50,6 @@ bool sweet_gpu_iova_reserve(uint64_t iova, uint64_t size);
+ void sweet_gpu_iova_free(uint64_t iova, uint64_t size);
+ bool sweet_gpu_vm_map(uint64_t iova, uint64_t pa, bool readonly);
+-void sweet_gpu_vm_unmap(uint64_t iova, uint64_t size);
+-void sweet_gpu_vm_flush(void);
++bool sweet_gpu_vm_unmap(uint64_t iova, uint64_t size);
++bool sweet_gpu_vm_flush(void);
+ void sweet_gpu_lock(void);
+ void sweet_gpu_unlock(void);
+@@ -59,4 +60,5 @@ uint32_t sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, un
  bool sweet_gpu_fence_done(uint32_t fence);
  uint32_t sweet_gpu_fence_last(void);
 +uint64_t sweet_gpu_fence_ticket(void);
  void sweet_gpu_mark_lost(void);
  void sweet_gpu_report(const char *why);
-@@ -80,4 +81,6 @@ enum {
+@@ -80,4 +82,6 @@ enum {
  	SweetNativeV2BoMap = 3,
  	SweetNativeV2BoFree = 4,
 +	SweetNativeV2Submit = 5,
 +	SweetNativeV2WaitFence = 6,
  	SweetNativeV2GetTimestamp = 7,
  	SweetNativeV2GetStatus = 8,
-@@ -87,4 +90,18 @@ enum {
+@@ -87,4 +91,18 @@ enum {
  	SweetNativeV2BoCpuUnmap = 14,
  };
 +struct sweet_native_v2_wait {
@@ -96,7 +153,29 @@ index 7185e46..08374d5 100644
 +static_assert(sizeof(sweet_native_v2_ib) == 24, "NativeAdreno v2 SubmitBuffer");
  struct sweet_native_v2_cpu_unmap {
  	uint64_t handle;
-@@ -168,4 +185,12 @@ class SweetAdrenoUserClient : public IOUserClient {
+@@ -129,4 +147,15 @@ static struct {
+ } gClientPids[32];
+ 
++/* One preallocated record per Native GPU mapping. Its IOVA remains reserved
++ * until both the CP and the SMMU are finished, even after the client dies. */
++struct sweet_native_reclaim {
++	sweet_native_reclaim *next;
++	IOMemoryDescriptor *md;
++	uint64_t iova, size, ticket;
++	uint32_t epoch, cleared;
++};
++static sweet_native_reclaim *gReclaimHead, *gReclaimTail;
++static thread_call_t gReclaimCall;
++
+ struct sweet_gem {
+ 	IOMemoryDescriptor       *md;           /* NULL: free slot */
+@@ -136,4 +165,5 @@ struct sweet_gem {
+ 	uint64_t                  size;
+ 	uint64_t                  nativeHandle; /* zero for Sweet ABI1; protected with md by the GPU lock */
++	sweet_native_reclaim     *reclaim;      /* Native BoMap only; no allocation on clientClose */
+ 	uint32_t                  cpuToken, cpuLeases;
+ 	uint64_t                  iova;
+@@ -168,4 +198,12 @@ class SweetAdrenoUserClient : public IOUserClient {
  	uint64_t          fQueues;      /* bit n = submitqueue id n open (id 0 = default, always) */
  	uint64_t          fNativeQueues; /* logical queues on the same ring, IDs above the ABI1 range */
 +	/* Bounded CP ticket history. Never infer ownership from a global fence high-water mark. */
@@ -109,7 +188,7 @@ index 7185e46..08374d5 100644
 +	bool              fNativeDrainFailed;
  	uint32_t          fLastFence;   /* last submission of this client */
  	bool              fClosed;
-@@ -193,4 +218,7 @@ class SweetAdrenoUserClient : public IOUserClient {
+@@ -193,4 +231,7 @@ class SweetAdrenoUserClient : public IOUserClient {
  	IOReturn nativeV2Queue(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args);
  	IOReturn nativeV2Cpu(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args);
 +	bool nativeBusy(uint32_t queue);
@@ -117,7 +196,137 @@ index 7185e46..08374d5 100644
 +	IOReturn nativeSubmit(const void *input, size_t in, IOExternalMethodArguments *args);
  
  public:
-@@ -345,4 +373,11 @@ SweetAdrenoUserClient::clientClose(void)
+@@ -218,4 +259,108 @@ OSDefineMetaClassAndStructors(AGXDeviceUserClient, SweetAdrenoUserClient);
+ /* ------------------------------------------------------------------ */
+ 
++/* The single ring cannot hold half a CP sequence space of outstanding jobs.
++ * A long-idle connection can still have tickets older than the signed comparison window. */
++static bool
++native_ticket_done(uint64_t ticket)
++{
++	return sweet_gpu_fence_done((uint32_t)ticket) || sweet_gpu_fence_ticket() - ticket >= (1ull << 31);
++}
++
++static void
++native_schedule_reclaim(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)thread_call_enter_delayed(gReclaimCall, deadline);
++}
++
++static void
++native_append_reclaim(sweet_native_reclaim *r)
++{
++	r->next = NULL;
++	if (gReclaimTail) {
++		gReclaimTail->next = r;
++	} else {
++		gReclaimHead = r;
++	}
++	gReclaimTail = r;
++}
++
++/* GPU lock held. Native mappings have no guard, alias, import or surface tail.
++ * Keep an independent reference: a failed map may still leave a CPU-only BO. */
++static void
++native_defer(sweet_gem *g, uint64_t iova, uint64_t ticket, uint32_t epoch)
++{
++	auto *r = g->reclaim;
++	g->reclaim = NULL;
++	g->md->retain();
++	*r = {NULL, g->md, iova, g->size, ticket, epoch, 0};
++	const bool first = gReclaimHead == NULL;
++	native_append_reclaim(r);
++	if (first) {
++		native_schedule_reclaim(20);
++	}
++}
++
++/* The PM thread is optional. Rotate pending records so a later close cannot
++ * hide a completed earlier ticket. Never sleep for a fence under the lock. */
++static void
++native_reclaim(thread_call_param_t, thread_call_param_t)
++{
++	sweet_native_reclaim *done = NULL;
++	sweet_gpu_lock();
++	const bool ready = sweet_gpu_ready();
++	const auto *last = gReclaimTail;
++	/* PTE writes include a barrier per 4 KiB. Bound both work and list traversal. */
++	const uint32_t limit = 4u << 20;
++	uint32_t budget = limit;
++	for (unsigned n = 0; ready && budget && gReclaimHead && n < 16; ++n) {
++		auto *r = gReclaimHead;
++		gReclaimHead = r->next;
++		if (!gReclaimHead) {
++			gReclaimTail = NULL;
++		}
++		if (!r->ticket || r->epoch != sweet_gpu_epoch() || native_ticket_done(r->ticket)) {
++			const uint32_t left = (uint32_t)r->size - r->cleared;
++			const uint32_t bytes = left < budget ? left : budget;
++			if (!sweet_gpu_vm_unmap(r->iova + r->cleared, bytes)) {
++				native_append_reclaim(r);
++				break; /* keep the full reservation; retry this chunk's sync */
++			}
++			budget -= bytes;
++			r->cleared += bytes;
++		}
++		if (r->cleared != r->size) {
++			native_append_reclaim(r);
++		} else {
++			sweet_gpu_iova_free(r->iova, r->size);
++			r->next = done;
++			done = r;
++		}
++		if (r == last) {
++			break;
++		}
++	}
++	if (gReclaimHead) {
++		native_schedule_reclaim(!ready ? 1000 : (budget < limit ? 1 : 20));
++	}
++	sweet_gpu_unlock();
++	while (done) {
++		auto *r = done;
++		done = r->next;
++		r->md->release();
++		IOFreeType(r, sweet_native_reclaim);
++	}
++}
++
++static void
++native_reclaim_init(void)
++{
++	if (!gReclaimCall) {
++		gReclaimCall = thread_call_allocate_with_options(native_reclaim, NULL,
++		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	}
++}
++
+ /* "pid,pid" of the open clients (with a trailing "+" when the list is cut) and their number; for kern.sweet_gpu. */
+ extern "C" void
+@@ -260,4 +405,5 @@ SweetAdrenoPublish(void)
+ 		return;
+ 	}
++	native_reclaim_init();
+ 	(void)PE_parse_boot_argn("sweetgpuuc", &agx, sizeof(agx));
+ 	{
+@@ -298,5 +444,5 @@ SweetAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, UInt32
+ 		return false;
+ 	}
+-	fGems = (struct sweet_gem *)IOMallocZeroData(sizeof(struct sweet_gem) * GEM_MAX);
++	fGems = IONewZero(sweet_gem, GEM_MAX);
+ 	if (fGems == NULL) {
+ 		return false;
+@@ -332,6 +478,5 @@ SweetAdrenoUserClient::free()
+ 	fSurfaceIndex.release();
+ 	if (fGems != NULL) {
+-		IOFreeData(fGems, sizeof(struct sweet_gem) * GEM_MAX);
+-		fGems = NULL;
++		IODelete(fGems, sweet_gem, GEM_MAX);
+ 	}
+ 	IOUserClient::free();
+@@ -345,4 +490,11 @@ SweetAdrenoUserClient::clientClose(void)
  		fClosed = true;
  		fNativeQueues = 0;
 +		/* Method 5 names IBs only. Drain once for all potentially referenced resources. */
@@ -129,21 +338,39 @@ index 7185e46..08374d5 100644
 +		}
  		IOLockLock(gClientsLock);
  		for (unsigned i = 0; i < 32; i++) {
-@@ -370,5 +405,5 @@ struct sweet_gem *
+@@ -370,5 +522,5 @@ struct sweet_gem *
  SweetAdrenoUserClient::gem(uint32_t handle)
  {
 -	if (fGems == NULL || handle == 0 || handle > GEM_MAX ||
 +	if (fClosed || fGems == NULL || handle == 0 || handle > GEM_MAX ||
  	    fGems[handle - 1].md == NULL || fGems[handle - 1].nativeHandle != 0) {
  		return NULL;
-@@ -505,5 +540,5 @@ SweetAdrenoUserClient::releaseGem(struct sweet_gem *g)
- 		done = waitFence(g->lastFence, (uint64_t)CLOSE_PATIENCE_MS * NSEC_PER_MSEC);
- 	}
--	if (g->iova != IOVA_UNSET && !sweet_gpu_ready()) {
-+	if (g->iova != IOVA_UNSET && (!sweet_gpu_ready() || (g->nativeHandle && fNativeDrainFailed))) {
+@@ -486,7 +638,6 @@ SweetAdrenoUserClient::waitFence(uint32_t fence, uint64_t ns)
+ 
+ /*
+- * Give a BO back (lock held). If the GPU might still use it (a submission that did not
+- * complete), the memory and its GPU mapping are deliberately leaked: freeing pages the GPU
+- * can still write would corrupt the kernel.
++ * Give a BO back (lock held). Native BOs can outlive the client via the reclaim
++ * queue. ABI1 keeps its original fail-safe retention policy on a failed drain.
+  */
+ void
+@@ -508,5 +659,13 @@ SweetAdrenoUserClient::releaseGem(struct sweet_gem *g)
  		done = false;
  	}
-@@ -517,4 +552,7 @@ SweetAdrenoUserClient::releaseGem(struct sweet_gem *g)
+-	if (!done) {
++	if (g->reclaim) {
++		if (!done || fNativeDrainFailed || !sweet_gpu_vm_unmap(g->iova, g->size)) {
++			const auto &job = fNativeJobs[(fNativeNext + SUBMIT_CMDS_MAX - 1) % SUBMIT_CMDS_MAX];
++			native_defer(g, g->iova, job.ticket, job.epoch);
++		} else {
++			sweet_gpu_iova_free(g->iova, g->vaLen);
++			IOFreeType(g->reclaim, sweet_native_reclaim);
++		}
++	} else if (!done) {
+ 		IOLog("SWEET GPU: BO iova %#llx size %llu still in use by the GPU; leaked\n", g->iova, g->size);
+ 		g->md->retain();
+@@ -517,4 +676,7 @@ SweetAdrenoUserClient::releaseGem(struct sweet_gem *g)
  		sweet_gpu_vm_unmap(g->iova, g->size + g->tail);
  		sweet_gpu_iova_free(g->iova, g->vaLen);
 +		if (!g->nativeHandle) {
@@ -151,7 +378,7 @@ index 7185e46..08374d5 100644
 +		}
  	}
  	if (g->alias != NULL) {
-@@ -603,4 +641,7 @@ SweetAdrenoUserClient::mapGem(struct sweet_gem *slot, uint32_t flags, uint32_t *
+@@ -603,4 +765,7 @@ SweetAdrenoUserClient::mapGem(struct sweet_gem *slot, uint32_t flags, uint32_t *
  	bool ro = (flags & SWEET_MSM_BO_GPU_READONLY) != 0;
  
 +	if (!slot->nativeHandle && nativeBusy(UINT32_MAX)) {
@@ -159,7 +386,29 @@ index 7185e46..08374d5 100644
 +	}
  	if (tail != 0 && (setIova != 0 || gScratchPA == 0)) {
  		tail = 0;
-@@ -638,4 +679,7 @@ SweetAdrenoUserClient::mapGem(struct sweet_gem *slot, uint32_t flags, uint32_t *
+@@ -627,10 +792,17 @@ SweetAdrenoUserClient::mapGem(struct sweet_gem *slot, uint32_t flags, uint32_t *
+ 		ok = sweet_gpu_vm_map(iova + size + t, gScratchPA, false);
+ 	}
+-	sweet_gpu_vm_flush();
++	const bool flushed = sweet_gpu_vm_flush();
++	if (slot->nativeHandle && !flushed) {
++		ok = false;
++	}
+ 	if (!ok) {
+-		sweet_gpu_vm_unmap(iova, mapped);
+-		sweet_gpu_iova_free(iova, taken);
++		const bool cleared = sweet_gpu_vm_unmap(iova, mapped);
++		if (!cleared && slot->reclaim) {
++			native_defer(slot, iova, 0, 0); /* no CP work; retry the invalidation */
++		} else {
++			sweet_gpu_iova_free(iova, taken);
++		}
+ 		IOLog("SWEET GPU: cannot map %llu bytes into the GPU address space (page %llu)\n", size, mapped / GPU_PAGE);
+-		return kIOReturnNoMemory;
++		return slot->nativeHandle && (!flushed || !cleared) ? kIOReturnIOError : kIOReturnNoMemory;
+ 	}
+ 	slot->iova = iova;
+@@ -638,4 +810,7 @@ SweetAdrenoUserClient::mapGem(struct sweet_gem *slot, uint32_t flags, uint32_t *
  	slot->tail = tail;
  	slot->flags = flags;
 +	if (!slot->nativeHandle) {
@@ -167,14 +416,14 @@ index 7185e46..08374d5 100644
 +	}
  	*handle = (uint32_t)(slot - fGems) + 1;
  	return kIOReturnSuccess;
-@@ -1177,5 +1221,5 @@ SweetAdrenoUserClient::surfaceBo(struct sweet_gpu_surface_bo *r)
+@@ -1177,5 +1352,5 @@ SweetAdrenoUserClient::surfaceBo(struct sweet_gpu_surface_bo *r)
  	sweet_gpu_lock();
  	ret = kIOReturnNoResources;
 -	if (!sweet_gpu_ready()) {
 +	if (fClosed || !sweet_gpu_ready()) {
  		ret = kIOReturnNotReady;
  	} else {
-@@ -1354,6 +1398,13 @@ SweetAdrenoUserClient::nativeV2Queue(uint32_t method, const void *input, size_t
+@@ -1354,6 +1529,13 @@ SweetAdrenoUserClient::nativeV2Queue(uint32_t method, const void *input, size_t
  		} else {
  			const uint64_t bit = 1ull << (id - QUEUE_IDS);
 -			ret = (fNativeQueues & bit) ? kIOReturnSuccess : kIOReturnBadArgument;
@@ -190,17 +439,9 @@ index 7185e46..08374d5 100644
 +			}
  		}
  	}
-@@ -1362,4 +1413,146 @@ SweetAdrenoUserClient::nativeV2Queue(uint32_t method, const void *input, size_t
+@@ -1362,4 +1544,138 @@ SweetAdrenoUserClient::nativeV2Queue(uint32_t method, const void *input, size_t
  }
  
-+/* The single ring cannot hold half a CP sequence space of outstanding jobs.
-+ * A long-idle connection can still have tickets older than the signed comparison window. */
-+static bool
-+native_ticket_done(uint64_t ticket)
-+{
-+	return sweet_gpu_fence_done((uint32_t)ticket) || sweet_gpu_fence_ticket() - ticket >= (1ull << 31);
-+}
-+
 +IOReturn
 +SweetAdrenoUserClient::nativeWait(const sweet_native_v2_wait &req)
 +{
@@ -337,14 +578,50 @@ index 7185e46..08374d5 100644
 +
  IOReturn
  SweetAdrenoUserClient::nativeV2Cpu(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args)
-@@ -1469,5 +1662,5 @@ SweetAdrenoUserClient::nativeV2Bo(uint32_t method, const void *input, size_t in,
+@@ -1461,4 +1777,15 @@ SweetAdrenoUserClient::nativeV2Bo(uint32_t method, const void *input, size_t in,
+ 	}
+ 
++	/* Allocate before taking the lock. A close must never need memory to save a live BO. */
++	sweet_native_reclaim *reserve = NULL;
++	if (method == SweetNativeV2BoMap) {
++		if (!gReclaimCall) {
++			return kIOReturnNoResources;
++		}
++		reserve = IOMallocType(sweet_native_reclaim);
++		if (!reserve) {
++			return kIOReturnNoMemory;
++		}
++	}
+ 	/* The low bits locate the slot; only a full generation match owns it. */
+ 	sweet_gpu_lock();
+@@ -1469,5 +1796,5 @@ SweetAdrenoUserClient::nativeV2Bo(uint32_t method, const void *input, size_t in,
  		struct sweet_gem *g = nativeGem(request.handle);
  		if (g != NULL) {
 -			if (method == SweetNativeV2BoFree && g->cpuLeases) {
 +			if (method == SweetNativeV2BoFree && (g->cpuLeases || (g->iova && nativeBusy(UINT32_MAX)))) {
  				ret = kIOReturnBusy;
  			} else if (method == SweetNativeV2BoFree) {
-@@ -1544,4 +1737,19 @@ SweetAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+@@ -1479,5 +1806,11 @@ SweetAdrenoUserClient::nativeV2Bo(uint32_t method, const void *input, size_t in,
+ 				uint32_t flags = (request.permissions & 2u) ? 0 : SWEET_MSM_BO_GPU_READONLY;
+ 				uint32_t unused;
++				g->reclaim = reserve;
+ 				ret = mapGem(g, flags, &unused, request.iova);
++				reserve = NULL;
++				if (ret != kIOReturnSuccess) {
++					reserve = g->reclaim; /* NULL if failed rollback queued it */
++					g->reclaim = NULL;
++				}
+ 				reply.iova = g->iova;
+ 			}
+@@ -1485,4 +1818,7 @@ SweetAdrenoUserClient::nativeV2Bo(uint32_t method, const void *input, size_t in,
+ 	}
+ 	sweet_gpu_unlock();
++	if (reserve) {
++		IOFreeType(reserve, sweet_native_reclaim);
++	}
+ 	return ret == kIOReturnSuccess && method == SweetNativeV2BoMap ?
+ 	       adreno_out(args, &reply, sizeof(reply)) : ret;
+@@ -1544,4 +1880,19 @@ SweetAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
  			uint32_t method = 0;
  			memcpy(&method, (const uint8_t *)args->structureInput + sizeof(magic), sizeof(method));
 +			if (method == SweetNativeV2Submit || method == SweetNativeV2WaitFence) {

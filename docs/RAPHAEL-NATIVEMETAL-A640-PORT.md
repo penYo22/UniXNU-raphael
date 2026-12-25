@@ -3,7 +3,8 @@
 Status: the Sweet user client handles the NTNL probe, `QUERY`, `GET_DEVICE_INFO`,
 `GetStatus`, `GetTimestamp`, `CreateQueue`, `CloseQueue`, `BoAlloc`, `BoMap`,
 `BoCpuMap`, `BoCpuUnmap` and `BoFree`. The offline 0310 candidate adds
-single-ring `Submit` and `WaitFence`. Imports, manifests and the A640 shader/PM4
+single-ring `Submit`, `WaitFence` and deferred Native mapping reclaim.
+Imports, manifests and the A640 shader/PM4
 backend are still missing. No device test is claimed.
 The original host-build and research revisions are:
 
@@ -131,17 +132,32 @@ consumers keep the low word. Each connection retains 128 recent jobs plus
 wrap splits a range. Older disjoint ranges can expire and then fail closed.
 
 On one connection, an ABI1 mapping prevents Native submission, and pending
-Native work blocks new ABI1 mappings. Recheck the recovery epoch after the
-close wait: a successful reset stopped the old CP, while an unresolved timeout
-or lost device still requires retaining mapped pages. There is no deferred
-reclaim for these retained pages. NativeMetal's `resolved_imports` list in
-`backend-xnu-adreno` filters on `bo.is_imported`; it cannot prove that an
-owned BO is unused. Do not use it to relax the conservative free policy.
+Native work blocks new ABI1 mappings. NativeMetal's `resolved_imports` list
+in `backend-xnu-adreno` filters on `bo.is_imported`; it cannot prove that an
+owned BO is unused. The close path waits once for the connection's last
+Native ticket, including mappings not explicitly listed as IBs.
 
-The host test replays the driver's PM4 ring writer, fence check and fault
-handling with simulated registers, CP memory, completion and recovery. It
-checks the 17 dwords of a two-IB submission across the end of the ring. It
-does not execute the IBs. Sweet still shares GPU addresses between clients;
+Each Native mapping reserves a typed reclaim record before it can be published.
+The GEM array uses the typed array allocator because it holds kernel pointers.
+After a two-second close timeout, the GPU lock protects transfer of the mapping,
+descriptor reference, ticket and epoch to a device queue. No client pointer
+or allocation is needed after close. A serialized XNU thread call can retire
+the mapping after completion or a successful reset even if PM is disabled.
+Device loss blocks reclaim even when recovery already advanced the epoch and
+wrote the completion word. A permanently lost device keeps its pages pinned.
+
+Each pass examines up to 16 records and clears at most 4 MiB of GPU mappings.
+The full address range remains reserved through the last successful SMMU TLB
+sync. A failed sync during Native map rollback or free also defers reuse.
+Descriptor references are released outside the GPU lock by the worker. ABI1
+has its existing retention policy. Neither path establishes per-client isolation.
+
+The host test replays the driver's PM4 ring writer, fence check, fault handling,
+unmap and reclaim callback with simulated registers, PTEs, thread scheduling,
+completion and recovery. It checks the 17 dwords of a two-IB submission across
+the end of the ring, reverse-order client closes at CP wrap, TLB sync failure
+and retry, and partial unmap with the whole IOVA still reserved. It does not
+execute the IBs. Sweet still shares GPU addresses between clients;
 range checks cannot validate indirect resource references or A6xx commands.
 Keep this candidate separate from device builds pending isolation and command
 validation.

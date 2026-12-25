@@ -31,8 +31,8 @@ static uint64_t round_page_64(uint64_t n) { return (n + PAGE_SIZE - 1) & ~(PAGE_
 #define APPLE_KEXT_OVERRIDE
 #define OSDeclareDefaultStructors(T)
 #define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
-#define IOFreeData(p, n) std::free(p)
-#define IOMallocZeroData(n) test_alloc(n)
+#define IONewZero(T, n) static_cast<T *>(test_alloc(sizeof(T) * (n)))
+#define IODelete(p, T, n) do { std::free(p); (p) = nullptr; } while (0)
 static void IOLog(const char *, ...) {}
 struct OSObject {};
 struct IOExternalMethodDispatch {};
@@ -54,6 +54,8 @@ static void IOLockLock(IOLock *p) { assert(!p->held); p->held = true; }
 static void IOLockUnlock(IOLock *p) { assert(p->held); p->held = false; }
 static void sweet_gpu_lock() { IOLockLock(&gpuLock); }
 static void sweet_gpu_unlock() { IOLockUnlock(&gpuLock); }
+#define IOMallocType(T) (assert(!gpuLock.held), static_cast<T *>(test_alloc(sizeof(T))))
+#define IOFreeType(p, T) do { assert(p); std::free(p); (p) = nullptr; } while (0)
 static int proc_selfpid() { return 42; }
 struct SweetSurface { void retain() { std::abort(); } void release() { std::abort(); } };
 struct IOMemoryMap { void unmap() { std::abort(); } void release() { std::abort(); } };
@@ -91,7 +93,8 @@ static struct { unsigned mhz; } gpu_levels[] = {{710}};
 static uint32_t a630_level_max, a630_suspends;
 enum { gmu, GMU_AO_COUNTER_H, GMU_AO_COUNTER_L, GMU_AO_AHB_FENCE_CTRL, GMU_AHB_FENCE_STATUS,
        GMU_RPMH_POWER_STATE, cc, GPUCC_GX_GDSCR, smmu_base, CP_CB, SMMU_CB_FSR,
-       A6XX_CP_RB_RPTR, A6XX_CP_RB_WPTR, A6XX_CP_ALWAYS_ON_COUNTER, SMMU_CB_FAR, SMMU_CB_FSYNR0 };
+       A6XX_CP_RB_RPTR, A6XX_CP_RB_WPTR, A6XX_CP_ALWAYS_ON_COUNTER, SMMU_CB_FAR, SMMU_CB_FSYNR0,
+       SMMU_CB_TLBIALL, SMMU_CB_TLBSYNC, SMMU_CB_TLBSTATUS };
 static unsigned SMMU_CB(unsigned id) { return id; }
 static uint64_t timer;
 static uint32_t gpu_rd(unsigned base, unsigned reg) {
@@ -110,9 +113,25 @@ static uint32_t gpu_rd(unsigned base, unsigned reg) {
 }
 static std::function<void()> onWait;
 static std::vector<uint32_t> published;
+static bool invalidating;
+static unsigned failSync;
 static void gpu_wr(unsigned base, unsigned reg, unsigned value) {
+    assert(!a630_dev.lost && gpuLock.held && base == smmu_base + CP_CB);
+    if (reg == SMMU_CB_TLBIALL) {
+        assert(!value && !invalidating);
+        invalidating = true;
+        return;
+    }
     assert(gpuLock.held && fault && base == smmu_base + CP_CB && reg == SMMU_CB_FSR && value == 2);
     fault = false;
+}
+static bool smmu_sync(vm_offset_t base, uint32_t sync, uint32_t status) {
+    assert(invalidating && gpuLock.held && base == smmu_base + CP_CB);
+    assert(sync == SMMU_CB_TLBSYNC && status == SMMU_CB_TLBSTATUS);
+    invalidating = false;
+    if (!failSync) return true;
+    --failSync;
+    return false;
 }
 static bool gx_is_on(unsigned v) { return v != 0; }
 static bool gpu_resume() { std::abort(); }
@@ -131,6 +150,32 @@ static void gpu_w(unsigned reg, unsigned value) {
 }
 constexpr uint64_t NSEC_PER_SEC = 1000000000, NSEC_PER_USEC = 1000;
 static uint64_t mach_absolute_time() { return now; }
+using thread_call_param_t = void *;
+using thread_call_t = void (*)(thread_call_param_t, thread_call_param_t);
+static thread_call_t pendingCall;
+static uint64_t pendingAt;
+enum { THREAD_CALL_PRIORITY_KERNEL = 1, THREAD_CALL_OPTIONS_ONCE = 1 };
+static thread_call_t thread_call_allocate_with_options(thread_call_t fn, void *p, unsigned pri, unsigned opts) {
+    assert(!p && pri == THREAD_CALL_PRIORITY_KERNEL && opts == THREAD_CALL_OPTIONS_ONCE);
+    return test_fail_alloc ? nullptr : fn;
+}
+static void clock_interval_to_deadline(unsigned ms, unsigned scale, uint64_t *deadline) {
+    *deadline = now + uint64_t(ms) * scale;
+}
+static bool thread_call_enter_delayed(thread_call_t fn, uint64_t when) {
+    assert(gpuLock.held && fn && !pendingCall && when > now);
+    pendingCall = fn;
+    pendingAt = when;
+    return false;
+}
+static void tick() {
+    assert(!gpuLock.held && pendingCall);
+    auto callback = pendingCall;
+    pendingCall = nullptr;
+    if (now < pendingAt) now = pendingAt;
+    callback(nullptr, nullptr);
+    assert(!gpuLock.held);
+}
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *out) { *out = n; }
 static void delay_for_interval(unsigned n, uint64_t unit) {
     assert(!gpuLock.held);
@@ -148,18 +193,25 @@ static void sweet_gpu_report(const char *) { assert(gpuLock.held); }
 static uint32_t sweet_gpu_epoch() { assert(gpuLock.held); return epoch; }
 static void sweet_gpu_debug(uint32_t *) { std::abort(); }
 static void sweet_gpu_cache_sync(void *, size_t) {}
-static void sweet_gpu_vm_flush() { assert(gpuLock.held); }
 static std::map<uint64_t, bool> pages;
-static uint64_t failAt;
+static uint64_t failAt, pteVa, pte;
 static bool sweet_gpu_vm_map(uint64_t va, uint64_t, bool ro) {
     assert(gpuLock.held);
     if (va == failAt) return false;
     assert(pages.emplace(va, ro).second);
+    a630_dev.bytes_mapped += 4096;
     return true;
 }
-static void sweet_gpu_vm_unmap(uint64_t va, uint64_t n) {
-    assert(gpuLock.held);
-    for (uint64_t off = 0; off < n; off += 4096) pages.erase(va + off);
+static volatile uint64_t *gvm_slot(uint64_t va, bool create) {
+    assert(gpuLock.held && !a630_dev.lost && !create);
+    pteVa = va;
+    pte = pages.count(va);
+    return &pte;
+}
+static void pte_wr(vm_offset_t slot, unsigned off, uint64_t value) {
+    assert(gpuLock.held && slot == reinterpret_cast<uintptr_t>(&pte) && !off && !value);
+    assert(pages.erase(pteVa) == 1 && a630_dev.bytes_mapped >= 4096);
+    pte = 0;
 }
 
 // Permit the initial submit traces, but no lost ranges or invalid IB diagnostics.
@@ -302,6 +354,14 @@ int main() {
     sweet_gem_close close{1, 0};
     assert(call(SWEET_GPU_SEL_GEM_CLOSE, &close, sizeof(close), nullptr, 0) == kIOReturnBadArgument);
     assert(map(first, 0, 1) == kIOReturnBadArgument && map(first, GVM_BASE, 5) == kIOReturnBadArgument);
+    test_fail_alloc = true;
+    native_reclaim_init();
+    assert(map(first, GVM_BASE, 1) == kIOReturnNoResources && pages.empty());
+    test_fail_alloc = false;
+    native_reclaim_init();
+    test_fail_alloc = true;
+    assert(map(first, GVM_BASE, 1) == kIOReturnNoMemory && pages.empty());
+    test_fail_alloc = false;
     assert(map(first, UINT64_MAX - 4095, 1) != 0 && pages.empty());
     assert(!map(first, GVM_BASE, 1) && pages.size() == 1 && pages.at(GVM_BASE));
     assert(!beginCpu(first, again) && again.token != cpu.token);
@@ -487,18 +547,109 @@ int main() {
     auto *pinned = view(cpu.token);
     scoped.req.buffers[0] = {next, GVM_BASE, 4};
     assert(!call(0, &scoped, sizeof(scoped), &ticket, sizeof(ticket)));
+    test_fail_alloc = true; // teardown must not allocate anything
     assert(!slow.clientClose() && completed != issued && !a630_dev.lost);
+    assert(!slow.clientClose() && pendingCall);
     slow.free();
     pinned->release();
     assert(live == 1 && pages.size() == 2);
-    // Only the harness can now stop the simulated CP and discard the retained fixture.
+    // After the client is gone, only the driver can still return this mapping.
+    tick();
+    assert(live == 1 && pages.size() == 2);
     completed = issued;
-    sweet_gpu_lock();
-    sweet_gpu_vm_unmap(GVM_BASE, alloc.req.bytes);
-    sweet_gpu_iova_free(GVM_BASE, alloc.req.bytes);
-    sweet_gpu_unlock();
-    pinned->release();
-    assert(!live && pages.empty());
+    tick();
+    test_fail_alloc = false;
+    assert(!live && pages.empty() && !pendingCall);
+    assert(gvm_nfree == 1 && gvm_free[0].start == GVM_BASE && gvm_free[0].size == GVM_END - GVM_BASE);
+
+    // Even after the PTE has gone, neither an IOVA nor its descriptor may be reused
+    // until the context TLB sync succeeds. Cover both map rollback and ordinary free.
+    SweetAdrenoUserClient sync{};
+    assert(sync.initWithTask(4, nullptr, 0));
+    connection = &sync;
+    assert(!create(first) && !create(second));
+    failSync = 2;
+    assert(map(first, GVM_BASE, 3) == kIOReturnIOError && !failSync && pages.empty());
+    assert(!drop(first) && live == 2 && !a630_dev.bytes_mapped);
+    assert(map(second, GVM_BASE, 1) == kIOReturnNoSpace);
+    failSync = 1;
+    tick();
+    assert(!failSync && live == 2 && map(second, GVM_BASE, 1) == kIOReturnNoSpace);
+    tick();
+    assert(live == 1 && !pendingCall && !map(second, GVM_BASE, 1));
+    failSync = 1;
+    assert(!drop(second) && live == 1 && pages.empty() && !failSync);
+    assert(!sync.clientClose());
+    sync.free();
+    tick();
+    assert(!live && !pendingCall && !a630_dev.bytes_mapped);
+
+    // Newer client closes first, across CP wrap. The old client owns more than
+    // one callback batch, including indirect BOs never named by the IB list.
+    SweetAdrenoUserClient older{}, newer{};
+    assert(older.initWithTask(5, nullptr, 0) && newer.initWithTask(6, nullptr, 0));
+    connection = &older;
+    issued = completed = UINT32_MAX - 1;
+    for (unsigned i = 0; i < 18; ++i) {
+        assert(!create(next) && !map(next, GVM_BASE + alloc.req.bytes * i, 3));
+        if (!i) scoped.req.buffers[0] = {next, GVM_BASE, 4};
+    }
+    assert(!create(next)); // unmapped storage can be freed on close
+    assert(!call(0, &scoped, sizeof(scoped), &ticket, sizeof(ticket)) && issued == UINT32_MAX);
+    connection = &newer;
+    assert(!create(next) && !map(next, GVM_END - alloc.req.bytes, 1));
+    scoped.req.buffers[0] = {next, GVM_END - alloc.req.bytes, 4};
+    assert(!call(0, &scoped, sizeof(scoped), &ticket, sizeof(ticket)) && issued == 1);
+    assert(!newer.clientClose() && !older.clientClose());
+    newer.free();
+    older.free();
+    tick();
+    assert(live == 19 && pages.size() == 38);
+    completed = UINT32_MAX;
+    tick();
+    assert(live > 1 && live < 19 && pages.count(GVM_END - 4096));
+    tick();
+    assert(live == 1 && pages.size() == 2 && pages.count(GVM_END - 4096));
+    // Recovery writes the completion word and advances the epoch before resume.
+    // A failed resume is not permission to touch the SMMU or release the pages.
+    ++epoch;
+    completed = issued;
+    a630_dev.lost = true;
+    tick();
+    assert(live == 1 && pages.size() == 2 && pendingCall);
+    a630_dev.lost = false;
+    completed = UINT32_MAX; // old epoch is now void, regardless of scratch contents
+    ++epoch;
+    tick();
+    completed = issued;
+    assert(!live && pages.empty() && !pendingCall && !a630_dev.bytes_mapped);
+    assert(gvm_nfree == 1 && gvm_free[0].start == GVM_BASE && gvm_free[0].size == GVM_END - GVM_BASE);
+    // A partial unmap must keep the whole IOVA reserved, even on a retry of the final chunk.
+    SweetAdrenoUserClient large{}, reuse{};
+    assert(large.initWithTask(7, nullptr, 0) && reuse.initWithTask(8, nullptr, 0));
+    connection = &large;
+    alloc.req.bytes = (4u << 20) + 4096;
+    assert(!create(first) && !map(first, GVM_BASE, 3));
+    scoped.req.buffers[0] = {first, GVM_BASE, 4};
+    assert(!call(0, &scoped, sizeof(scoped), &ticket, sizeof(ticket)));
+    assert(!large.clientClose());
+    large.free();
+    completed = issued;
+    tick();
+    assert(live == 1 && pages.size() == 1 && pages.count(GVM_BASE + (4u << 20)));
+    connection = &reuse;
+    alloc.req.bytes = 4096;
+    assert(!create(second) && map(second, GVM_BASE, 1) == kIOReturnNoSpace);
+    failSync = 1;
+    tick();
+    assert(!failSync && pages.empty() && live == 2 && map(second, GVM_BASE, 1) == kIOReturnNoSpace);
+    tick();
+    assert(!pendingCall && live == 1 && !map(second, GVM_BASE, 1));
+    assert(!reuse.clientClose());
+    reuse.free();
+    assert(!live && pages.empty() && !pendingCall && !a630_dev.bytes_mapped);
+    assert(gvm_nfree == 1 && gvm_free[0].start == GVM_BASE && gvm_free[0].size == GVM_END - GVM_BASE);
+    std::puts("PASS Native reclaim: close timeout, TLB retry, two clients, CP wrap, lost and recovered epochs, chunked unmap");
     // Failed recovery after a full ring must not publish a ticket or advance WPTR.
     const auto before = hwWptr;
     const uint64_t va = GVM_BASE;
