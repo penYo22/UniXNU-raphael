@@ -1,10 +1,9 @@
 # Raphael NativeMetal / Adreno 640 port assessment
 
-Status: the existing Sweet user client now answers the NativeAdreno ABI v2
-discovery probe, `QUERY`, and `GET_DEVICE_INFO` through the NTNL tunnel. BO
-allocation, mapping, submission, fences, and the A640 shader backend are still
-unimplemented; this is an ABI discovery milestone, not a rendering port. No
-XNU kernel build or device test is claimed. This report is pinned to:
+Status: the Sweet user client handles the NTNL probe, `QUERY`, `GET_DEVICE_INFO`,
+`BoAlloc`, `BoMap` and `BoFree`. CPU mapping, imports, submission, fences and
+the A640 shader/PM4 backend are still missing. No device test is claimed.
+The original host-build and research revisions are:
 
 - NativeMetal `349bfcfeed21fd55cd4c430c852b0ff76539a725`
 - Adreno740 `0bd6c5e4528833401bd635224862c3f111587866`
@@ -12,7 +11,27 @@ XNU kernel build or device test is claimed. This report is pinned to:
 - Raphael kernel overlay `0497e1f434e8b44c6b54dc5275837b56da5bdfbc`
 - Same-SoC UniXNU-andromeda `0d5014b63f9b34b5b006e0453095843b030f7da1`
 
-All source snapshots are under `work/native-metal-port-research/`.
+## Upstream and CI audit (2026-12-25)
+
+The [GPU porting guide](https://github.com/UniXNU/UniXNU/blob/4a9aab78c1f42c1819ad8e994da7743e4ad1e14a/docs/zh/porting/gpu.md)
+and [progress notes](https://github.com/UniXNU/LLM-Docs/tree/90f1a318c1b2115baa73c440e25f8c87bf5b1868/native-metal)
+describe sheng's A740, separate client address spaces and Method 21. Sweet
+shares one GPU address space. Isolating handle lookups does not isolate GPU VAs.
+The [current ABI header](https://github.com/UniXNU/Adreno740/blob/7bc4d61ca41cdddf92ccec11bf615130bfa6e591/NativeAdrenoABI.h)
+matches the local ABI v2 mirror byte for byte. Its `NativeAdrenoUserClient.cpp`
+publishes an unmapped allocation, accepts one map with explicit permissions,
+and retires ownership on free. The NTNL request is two 32-bit words followed
+by the method's exact input; the output has no tunnel header.
+
+The [upstream backend](https://github.com/UniXNU/NativeMetal/blob/13fdbead63070f54d7f0a95dfbbac80874fc1c81/rust/backend-xnu-adreno/src/lib.rs#L621)
+rejects chips outside its [A740/A750 resource contract](https://github.com/UniXNU/NativeMetal/blob/13fdbead63070f54d7f0a95dfbbac80874fc1c81/schema/rust/src/resource.rs#L8).
+It expects an accelerator service opened with type `0x4147`; Raphael publishes
+`SweetAdreno630`. Answering NTNL on Sweet does not register a Metal accelerator.
+
+XNU run `51723061644` (aa42bdb) failed the 16 KiB user-client size assertions.
+Run `51739209796` (31141dd) built the kernel after moving the handle table to
+the heap; host run `51739209873` also passed. Those runs predate the mapping
+and lifetime fixes below.
 
 ## Finding
 
@@ -46,9 +65,9 @@ driver:
 | NativeAdreno v2 operation | Raphael adapter policy |
 | --- | --- |
 | `BoAlloc` | Allocate a local Native handle backed by a Sweet GEM handle; handles are never cast between ABIs. |
-| `BoMap` | Translate to Sweet `SET_IOVA`; require 4 KiB alignment, client aperture bounds, GPU read permission, non-writeback and outer-shareable mappings. |
-| `Submit` | Translate each mapped IB to a Sweet submit command on the single ring; verify the caller IOVA and reject nonzero queue IDs and 64-bit fences. |
-| `BoCpuMap` | Return a Sweet `clientMemoryForType` selector token, never a pointer. |
+| `BoMap` | Reserve the exact 4 KiB-aligned range once, with read-only or read/write permissions, non-writeback and outer-shareable. |
+| `Submit` | Model only: validate IB bounds, queue and IOVA. Kernel submission remains unsupported. |
+| `BoCpuMap` | Unsupported. A legacy GEM handle is not a Native CPU mapping token. |
 | `BoImport` | Reject generic caller-page imports; Sweet ABI1 has only the IOSurface-specific import path. |
 | `SubmitManifest` | Reject until per-page ownership and cache-generation tracking exists. |
 | `DeviceInfo` | Report A640 and the existing aperture; advertise no UBWC capability until an A6xx resource contract supplies verified values. |
@@ -70,17 +89,20 @@ reports the existing A640 aperture and BO limit; device info reports only the
 known chip, GMEM, and IOVA facts, with unsupported cache and UBWC facts zeroed.
 
 Patch `0307-raphael-native-adreno-v2-bo-bridge.patch` adds `BoAlloc`,
-`BoMap`, and `BoFree`. It keeps NativeAdreno handles in a separate 64-bit table
-and routes the operations through the existing Sweet GEM and SMMU helpers.
-Only 4 KiB alignment, non-contiguous allocations, non-writeback mappings, and
-outer-shareable mappings are accepted.
+`BoMap`, and `BoFree`. A 64-bit generation and slot identify a Native BO in
+the existing heap GEM array. The GPU lock protects publication, lookup, mapping
+and release. ABI1 lookup skips Native slots. A 4 KiB request may have a 16 KiB
+CPU allocation, but only the requested bytes are mapped. The XNU preflight runs
+`python3 tools/raphael/test-official-gpu.py --compiler clang++ --sanitize` to
+exercise the replayed dispatch, GEM methods and IOVA free list with simulated
+memory descriptors and PTE writes, including failed map rollback and slot reuse.
 
 The pinned NativeAdreno v2 wire header is mirrored at
 `xnu/gpu-abi/native_adreno_abi_v2.h` from UniXNU/Adreno740
 `0bd6c5e4528833401bd635224862c3f111587866` (MIT). Its fixed sizes, selector
 numbers and A640 `DeviceInfo` representation are compile-checked by
 `tools/raphael/test-native-adreno-abi-v2-layout.cpp`. The XNU workflow applies
-patch 0306 with the kernel source, but the standalone NativeMetal host workflow
+patches 0306 and 0307 with the kernel source, but the standalone NativeMetal host workflow
 does not compile XNU. Passing these host checks does not establish that the
 NativeMetal backend can render on A640.
 

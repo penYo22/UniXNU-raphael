@@ -445,6 +445,30 @@ extern "C" int gate(unsigned fence, unsigned us, bool scanout, bool fresh) {
     print('PASS A640 display demand, PM fence recheck, coalescing, caps, sleep, rollback and downclock')
 
 
+def native_bo_test(tmp, cpp, gpu, compiler, flags, repo):
+    # Compile the actual client declarations, BO methods and aperture allocator.
+    # Only the unrelated ABI1 CPU-fini barrier needs an ARM instruction stub.
+    code = [gpu[gpu.index('#define GVM_BASE '):gpu.index('#define PTP_TABLE ')],
+            gpu[gpu.index('static struct {\n\tuint64_t start, size;'):gpu.index('extern void SweetAdrenoPublish(')],
+            cpp[cpp.index('#define GEM_MAX '):cpp.index('class SweetAdreno630 :')],
+            method(cpp, 'class SweetAdrenoUserClient : public IOUserClient') + ';']
+    for fn in ('bool\nsweet_gpu_iova_alloc(', 'bool\nsweet_gpu_iova_reserve(', 'void\nsweet_gpu_iova_free('):
+        code.append(method(gpu, fn))
+    for fn in ('bool\nSweetAdrenoUserClient::initWithTask(', 'void\nSweetAdrenoUserClient::free()',
+               'IOReturn\nSweetAdrenoUserClient::clientClose(', 'struct sweet_gem *\nSweetAdrenoUserClient::gem(',
+               'void\nSweetAdrenoUserClient::releaseGem(', 'IOReturn\nSweetAdrenoUserClient::mapGem(',
+               'IOReturn\nSweetAdrenoUserClient::gemNew(', 'IOReturn\nSweetAdrenoUserClient::gemInfo(',
+               'static IOReturn\nadreno_out(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Bo(',
+               'IOReturn\nSweetAdrenoUserClient::externalMethod('):
+        code.append(method(cpp, fn).replace('__asm__ volatile ("dsb sy" ::: "memory");', ''))
+    (tmp / 'sweet-bo.inc').write_text('\n'.join(code))
+    binary = tmp / 'native-bo'
+    test = Path(__file__).with_name('test-native-adreno-bo.cpp')
+    subprocess.run([compiler, *flags, '-I' + str(tmp), '-I' + str(repo / 'xnu/gpu-abi'),
+                    str(test), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=20)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--compiler', default=os.environ.get('CXX', 'c++'))
@@ -453,6 +477,7 @@ def main():
     repo = Path(__file__).resolve().parents[2]
     checker = runpy.run_path(str(repo / 'tools/raphael/check-patch-series.py'))
     selected = {GPU, FB, 'bsd/dev/sweet_a630.c', 'bsd/dev/sweet_fb.c', 'bsd/sys/sweet_fb_stats.h',
+                'iokit/Kernel/arm/SweetAdrenoABI.h',
                 *('iokit/Kernel/arm/' + n for n in HEADERS)}
     with tempfile.TemporaryDirectory(prefix='raphael-official-binding-') as td:
         tmp = Path(td)
@@ -491,7 +516,9 @@ def main():
         subprocess.run([args.compiler, *flags, str(test), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=30)
         stats_test(tmp, fb, (tmp / 'bsd/dev/sweet_fb.c').read_text(), args.compiler, args.sanitize)
-        display_wait_test(tmp, fb, (tmp / 'bsd/dev/sweet_a630.c').read_text(), args.compiler, flags)
+        gpu = (tmp / 'bsd/dev/sweet_a630.c').read_text()
+        native_bo_test(tmp, cpp, gpu, args.compiler, flags, repo)
+        display_wait_test(tmp, fb, gpu, args.compiler, flags)
         return 0
 
 

@@ -12,6 +12,7 @@ from typing import Dict, List, Tuple
 
 
 PAGE = 0x1000
+GEM_SIZE_MAX = 256 << 20
 RAPHAEL_CHIP_ID = 0x06040001
 RAPHAEL_GMEM_BYTES = 0x100000
 NATIVE_DEVICE_CLIENT_IOVA = 1 << 0
@@ -88,7 +89,7 @@ class RaphaelNativeAdrenoA640Adapter:
         self.device = device
         self.bos: Dict[int, Bo] = {}
         self.sweet_to_native: Dict[int, int] = {}
-        self.next_native_handle = 1
+        self.next_native_handle = (1 << 32) + 1
         self.next_sweet_handle = device.next_handle
 
     def device_info(self) -> dict:
@@ -106,8 +107,8 @@ class RaphaelNativeAdrenoA640Adapter:
         }
 
     def bo_alloc(self, bytes_: int, align_log2: int = 12) -> int:
-        if bytes_ <= 0 or bytes_ % PAGE:
-            raise Invalid("BoAlloc bytes must be a positive 4 KiB multiple")
+        if bytes_ <= 0 or bytes_ > GEM_SIZE_MAX or bytes_ % PAGE:
+            raise Invalid("BoAlloc requires a positive 4 KiB multiple up to 256 MiB")
         if not 12 <= align_log2 <= 24:
             raise Invalid("BoAlloc alignment is outside the NativeAdreno ABI range")
         native = self.next_native_handle
@@ -119,6 +120,8 @@ class RaphaelNativeAdrenoA640Adapter:
         return native
 
     def bo_alloc_v2(self, bytes_: int, align_log2: int = 12, contiguous: int = 0) -> int:
+        if contiguous not in (0, 1) or not 12 <= align_log2 <= 24:
+            raise Invalid("invalid BoAlloc options")
         if contiguous:
             raise Unsupported("Raphael has no verified contiguous physical BO allocator")
         if align_log2 != 12:
@@ -131,13 +134,17 @@ class RaphaelNativeAdrenoA640Adapter:
             raise Invalid("BoMap reserved must be zero for the base adapter")
         if request.iova % PAGE:
             raise Invalid("BoMap IOVA must be 4 KiB aligned")
-        if request.permissions & 0x1 == 0:
-            raise Invalid("BoMap requires GPU read permission")
+        if request.permissions not in (1, 3):
+            raise Invalid("BoMap requires read or read/write permission")
+        if request.writeback not in (0, 1) or request.shareability not in (2, 3):
+            raise Invalid("invalid cache mode")
         # Raphael's A640 path uses explicit cache maintenance and
         # non-cacheable outer-shareable GPU mappings. Never silently downgrade
         # NativeAdreno's writeback/inner-shareable mode.
         if request.writeback != 0 or request.shareability != 2:
             raise Unsupported("A640 adapter only accepts non-coherent outer-shareable mappings")
+        if bo.mapped:
+            raise Invalid("a Native BO may only be mapped once")
         if request.iova < self.device.va_start or request.iova + bo.bytes > self.device.va_end:
             raise Invalid("BoMap range is outside Raphael's GPU aperture")
         for other in self.bos.values():
@@ -151,11 +158,8 @@ class RaphaelNativeAdrenoA640Adapter:
         return request.iova
 
     def bo_cpu_map_token(self, native_handle: int) -> int:
-        bo = self._bo(native_handle)
-        if not bo.mapped:
-            raise Invalid("BoCpuMap requires a live mapped BO")
-        # Sweet's clientMemoryForType uses the 32-bit GEM handle as selector.
-        return bo.sweet_handle
+        self._bo(native_handle)
+        raise Unsupported("BoCpuMap needs a separate mapping token and lifetime tracking")
 
     def submit(self, request: NativeSubmit) -> List[SweetSubmitCommand]:
         if not 1 <= len(request.buffers) <= 128:
@@ -225,13 +229,12 @@ def main() -> None:
     assert not info["flags"] & NATIVE_DEVICE_CACHED_COHERENT
 
     # Prove that a 64-bit Native handle is not cast to a 32-bit Sweet handle.
-    bo = adapter.bo_alloc(PAGE * 4)
-    assert bo == 1
-    record = adapter.bos.pop(bo)
-    record.native_handle = 0x100000001
-    adapter.bos[record.native_handle] = record
+    bo = adapter.bo_alloc_v2(PAGE * 4)
+    assert bo > 0xFFFFFFFF
+    record = adapter.bos[bo]
     adapter.bo_map(NativeMap(record.native_handle, 0x80010000, 1, 0, 2))
-    assert adapter.bo_cpu_map_token(record.native_handle) == 1
+    expect(Unsupported, lambda: adapter.bo_cpu_map_token(bo), "ABI1 slots are not CPU map tokens")
+    expect(Invalid, lambda: adapter.bo_map(NativeMap(bo, 0x80020000, 3, 0, 2)), "no remap")
     commands = adapter.submit(
         NativeSubmit((NativeSubmitBuffer(record.native_handle, 0x80010000, 16),))
     )
@@ -242,6 +245,8 @@ def main() -> None:
         "contiguous BOs must be refused until physical contiguity is proven",
     )
     freed = adapter.bo_alloc_v2(PAGE, 12, 0)
+    expect(Invalid, lambda: adapter.bo_map(NativeMap(freed, 0x80020000, 5, 0, 2)), "unknown permission")
+    expect(Invalid, lambda: adapter.bo_alloc_v2(GEM_SIZE_MAX + PAGE), "oversized BO")
     adapter.bo_free(freed)
 
     expect(
