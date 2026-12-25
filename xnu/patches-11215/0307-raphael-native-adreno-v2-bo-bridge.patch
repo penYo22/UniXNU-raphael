@@ -1,0 +1,223 @@
+raphael: bridge NativeAdreno v2 BO allocation, mapping and free
+
+Map the first three NativeMetal memory methods onto the existing Sweet GEM
+allocator and SMMU mapper. Handles stay in a separate 64-bit table; contiguous
+physical allocations, writeback mappings and inner-shareable mappings are
+rejected until Raphael has a verified implementation for them.
+
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -74,6 +74,37 @@ void SweetAdrenoPublish(void);
+ #define IOVA_UNSET              0
+ #define GPU_PAGE                0x1000ull       /* SMMU granule; never PAGE_SIZE (16 KiB) */
+ 
++enum {
++	SweetNativeV2BoAlloc = 2,
++	SweetNativeV2BoMap = 3,
++	SweetNativeV2BoFree = 4,
++};
++struct sweet_native_v2_bo {
++	uint64_t handle;
++	uint32_t gem;
++	uint32_t reserved;
++};
++struct sweet_native_v2_bo_alloc {
++	uint64_t bytes;
++	uint32_t align_log2;
++	uint32_t contiguous;
++};
++struct sweet_native_v2_bo_alloc_reply {
++	uint64_t handle;
++};
++struct sweet_native_v2_bo_map {
++	uint64_t handle, iova;
++	uint32_t permissions, writeback, shareability, reserved;
++};
++struct sweet_native_v2_bo_map_reply {
++	uint64_t iova;
++};
++struct sweet_native_v2_bo_free {
++	uint64_t handle;
++};
++static_assert(sizeof(sweet_native_v2_bo_alloc) == 16, "NativeAdreno v2 BoAlloc ABI");
++static_assert(sizeof(sweet_native_v2_bo_map) == 32, "NativeAdreno v2 BoMap ABI");
++
+ static IOLock *gClientsLock;           /* only the pid list below; the device lock is sweet_gpu_lock() */
+ static struct {
+ 	int32_t pid;
+@@ -118,6 +149,8 @@ class SweetAdrenoUserClient : public IOUserClient {
+ 	uint64_t          fQueues;      /* bit n = submitqueue id n open (id 0 = default, always) */
+ 	uint32_t          fLastFence;   /* last submission of this client */
+ 	bool              fClosed;
++	struct sweet_native_v2_bo *fNativeBo;
++	uint64_t          fNextNativeHandle;
+ 
+ 	struct sweet_gem *gem(uint32_t handle);
+ 	struct sweet_gem *surfaceGem(SweetSurface *surface);
+@@ -134,6 +167,7 @@ class SweetAdrenoUserClient : public IOUserClient {
+ 	IOReturn surfaceBo(struct sweet_gpu_surface_bo *r);
+ 	IOReturn aliasGem(struct sweet_gem *g, struct sweet_gpu_surface_bo *r);
+ 	IOReturn boSync(struct sweet_gpu_bo_sync *r);
++	IOReturn nativeV2Bo(uint32_t method, IOExternalMethodArguments *args);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -260,6 +294,14 @@ SweetAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, UInt32
+ 	IOLockUnlock(gClientsLock);
+ 	fGems = (struct sweet_gem *)IOMallocZeroData(sizeof(struct sweet_gem) * GEM_MAX);
+ 	if (fGems != NULL) {
++		fNativeBo = (struct sweet_native_v2_bo *)IOMallocZeroData(
++		    sizeof(struct sweet_native_v2_bo) * GEM_MAX);
++		if (fNativeBo == NULL) {
++			IOFreeData(fGems, sizeof(struct sweet_gem) * GEM_MAX);
++			fGems = NULL;
++			return false;
++		}
++		fNextNativeHandle = 1;
+ 		(void)fSurfaceIndex.allocate(); /* optional accelerator: allocation failure retains linear lookup */
+ 	}
+ 	return fGems != NULL;
+@@ -269,6 +311,10 @@ void
+ SweetAdrenoUserClient::free()
+ {
+ 	fSurfaceIndex.release();
++	if (fNativeBo != NULL) {
++		IOFreeData(fNativeBo, sizeof(struct sweet_native_v2_bo) * GEM_MAX);
++		fNativeBo = NULL;
++	}
+ 	if (fGems != NULL) {
+ 		IOFreeData(fGems, sizeof(struct sweet_gem) * GEM_MAX);
+ 		fGems = NULL;
+@@ -1218,6 +1264,120 @@ adreno_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++SweetAdrenoUserClient::nativeV2Bo(uint32_t method, IOExternalMethodArguments *args)
++{
++	const size_t header = 2 * sizeof(uint32_t);
++	const uint8_t *input;
++	size_t input_size;
++	struct sweet_native_v2_bo *slot = NULL;
++
++	if (args == NULL || args->structureInput == NULL ||
++	    args->structureInputDescriptor != NULL || args->structureOutputDescriptor != NULL ||
++	    args->structureInputSize < header || args->structureInputSize > 4096) {
++		return kIOReturnBadArgument;
++	}
++	input = (const uint8_t *)args->structureInput + header;
++	input_size = args->structureInputSize - header;
++	if (method == SweetNativeV2BoAlloc) {
++		sweet_native_v2_bo_alloc request = {};
++		sweet_native_v2_bo_alloc_reply reply = {};
++		if (input_size != sizeof(request) || args->structureOutput == NULL ||
++		    args->structureOutputSize != sizeof(reply)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(&request, input, sizeof(request));
++		if (request.bytes == 0 || (request.bytes & (GPU_PAGE - 1)) != 0 ||
++		    request.bytes > GEM_SIZE_MAX || request.align_log2 < 12 ||
++		    request.align_log2 > 24) {
++			return kIOReturnBadArgument;
++		}
++		if (request.contiguous != 0 || request.align_log2 != 12) {
++			return kIOReturnUnsupported;
++		}
++		for (uint32_t i = 0; i < GEM_MAX; i++) {
++			if (fNativeBo[i].handle == 0) {
++				slot = &fNativeBo[i];
++				break;
++			}
++		}
++		if (slot == NULL) {
++			return kIOReturnNoResources;
++		}
++		struct sweet_msm_gem_new gem_request = {};
++		gem_request.size = request.bytes;
++		IOReturn ret = gemNew(&gem_request);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		uint64_t handle = fNextNativeHandle++;
++		if (handle == 0) {
++			handle = fNextNativeHandle++;
++		}
++		slot->handle = handle;
++		slot->gem = gem_request.handle;
++		reply.handle = handle;
++		memcpy(args->structureOutput, &reply, sizeof(reply));
++		args->structureOutputSize = sizeof(reply);
++		return kIOReturnSuccess;
++	}
++	if (input_size != (method == SweetNativeV2BoMap ?
++	    sizeof(sweet_native_v2_bo_map) : sizeof(sweet_native_v2_bo_free)) ||
++	    (method == SweetNativeV2BoMap &&
++	    (args->structureOutput == NULL ||
++	    args->structureOutputSize != sizeof(sweet_native_v2_bo_map_reply))) ||
++	    (method == SweetNativeV2BoFree && args->structureOutputSize != 0)) {
++		return kIOReturnBadArgument;
++	}
++	for (uint32_t i = 0; i < GEM_MAX; i++) {
++		if (fNativeBo[i].handle != 0) {
++			uint64_t handle = 0;
++			memcpy(&handle, input, sizeof(handle));
++			if (fNativeBo[i].handle == handle) {
++				slot = &fNativeBo[i];
++				break;
++			}
++		}
++	}
++	if (slot == NULL || gem(slot->gem) == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (method == SweetNativeV2BoMap) {
++		sweet_native_v2_bo_map request = {};
++		sweet_native_v2_bo_map_reply reply = {};
++		memcpy(&request, input, sizeof(request));
++		if (request.iova & (GPU_PAGE - 1) || request.reserved != 0 ||
++		    (request.permissions & 1u) == 0 || (request.permissions & ~3u) != 0 ||
++		    request.writeback != 0 || request.shareability != 2) {
++			return request.writeback != 0 || request.shareability != 2 ?
++			    kIOReturnUnsupported : kIOReturnBadArgument;
++		}
++		struct sweet_msm_gem_info info = {};
++		info.handle = slot->gem;
++		info.info = SWEET_MSM_INFO_SET_IOVA;
++		info.value = request.iova;
++		IOReturn ret = gemInfo(&info);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		reply.iova = request.iova;
++		memcpy(args->structureOutput, &reply, sizeof(reply));
++		args->structureOutputSize = sizeof(reply);
++		return kIOReturnSuccess;
++	}
++	sweet_gpu_lock();
++	struct sweet_gem *g = gem(slot->gem);
++	if (g == NULL) {
++		sweet_gpu_unlock();
++		return kIOReturnBadArgument;
++	}
++	releaseGem(g);
++	bzero(g, sizeof(*g));
++	bzero(slot, sizeof(*slot));
++	sweet_gpu_unlock();
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ SweetAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
+@@ -1282,6 +1442,10 @@ SweetAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 			}
+ 			uint32_t method = 0;
+ 			memcpy(&method, (const uint8_t *)args->structureInput + sizeof(magic), sizeof(method));
++			if (method == SweetNativeV2BoAlloc || method == SweetNativeV2BoMap ||
++			    method == SweetNativeV2BoFree) {
++				return nativeV2Bo(method, args);
++			}
+ 			if (method != probe_method && method != query_method && method != device_info_method) {
+ 				return kIOReturnUnsupported;
+ 			}

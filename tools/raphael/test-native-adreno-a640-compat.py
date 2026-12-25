@@ -118,6 +118,13 @@ class RaphaelNativeAdrenoA640Adapter:
         self.sweet_to_native[sweet] = native
         return native
 
+    def bo_alloc_v2(self, bytes_: int, align_log2: int = 12, contiguous: int = 0) -> int:
+        if contiguous:
+            raise Unsupported("Raphael has no verified contiguous physical BO allocator")
+        if align_log2 != 12:
+            raise Unsupported("Sweet GEM only guarantees 4 KiB alignment")
+        return self.bo_alloc(bytes_, align_log2)
+
     def bo_map(self, request: NativeMap) -> int:
         bo = self._bo(request.handle)
         if request.reserved:
@@ -182,6 +189,13 @@ class RaphaelNativeAdrenoA640Adapter:
         del address, bytes_
         raise Unsupported("generic BoImport has no safe Sweet ABI1 equivalent")
 
+    def bo_free(self, native_handle: int) -> None:
+        bo = self._bo(native_handle)
+        if bo.submitted:
+            raise Unsupported("BoFree after submit needs fence-aware lifetime tracking")
+        del self.sweet_to_native[bo.sweet_handle]
+        del self.bos[native_handle]
+
     def submit_manifest(self) -> None:
         raise Unsupported("manifests need per-page ownership and cache generation tracking")
 
@@ -222,6 +236,13 @@ def main() -> None:
         NativeSubmit((NativeSubmitBuffer(record.native_handle, 0x80010000, 16),))
     )
     assert commands == [SweetSubmitCommand(1, 0, 16)]
+    expect(
+        Unsupported,
+        lambda: adapter.bo_alloc_v2(PAGE, 12, 1),
+        "contiguous BOs must be refused until physical contiguity is proven",
+    )
+    freed = adapter.bo_alloc_v2(PAGE, 12, 0)
+    adapter.bo_free(freed)
 
     expect(
         Unsupported,

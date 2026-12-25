@@ -69,6 +69,12 @@ Sweet ABI1 dispatch unchanged, and rejects other v2 methods. The ABI query
 reports the existing A640 aperture and BO limit; device info reports only the
 known chip, GMEM, and IOVA facts, with unsupported cache and UBWC facts zeroed.
 
+Patch `0307-raphael-native-adreno-v2-bo-bridge.patch` adds `BoAlloc`,
+`BoMap`, and `BoFree`. It keeps NativeAdreno handles in a separate 64-bit table
+and routes the operations through the existing Sweet GEM and SMMU helpers.
+Only 4 KiB alignment, non-contiguous allocations, non-writeback mappings, and
+outer-shareable mappings are accepted.
+
 The pinned NativeAdreno v2 wire header is mirrored at
 `xnu/gpu-abi/native_adreno_abi_v2.h` from UniXNU/Adreno740
 `0bd6c5e4528833401bd635224862c3f111587866` (MIT). Its fixed sizes, selector
@@ -91,8 +97,8 @@ AIR-to-NIR/A740 backend and does not supply a finished NativeMetal A640 port.
 ## Port sequence
 
 1. Keep the existing A640 GPU initialization, SMMU and ring driver. Extend the
-   0306 query-only tunnel with validated BO allocation/map/free, submit and
-   fence operations over the existing A640 implementation. Preserve the
+   0307 BO bridge with validated submit and fence operations over the existing
+   A640 implementation. Preserve the
    current ABI for existing clients.
 2. Build an A6xx backend and PM4 emitter using an exact pinned Mesa/Freedreno
    revision. Initially support only a small, explicit format and render
