@@ -56,6 +56,7 @@ env:
   # enough; it deliberately does not wrap $(CC), which would confuse mig.
   CCACHE: ccache
   CCACHE_DIR: ${{ github.workspace }}/.ccache
+  HOMEBREW_NO_AUTO_UPDATE: "1"
   # NOT CCACHE_BASEDIR / CCACHE_NOHASHDIR: base_dir rewrote __FILE__ to ../../../../../xnu/... in
   # the kernel (functionally harmless, but not byte-identical to an uncached build). The
   # runner workspace path is constant, so absolute paths in the hash cost nothing.
@@ -153,6 +154,7 @@ jobs:
           ls "$PDIR"
 
       - name: Deps
+        timeout-minutes: 15
         run: |
           brew install jq gum bash cmake ninja ccache
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
