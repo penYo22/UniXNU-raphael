@@ -1,8 +1,9 @@
 # Raphael NativeMetal / Adreno 640 port assessment
 
 Status: the Sweet user client handles the NTNL probe, `QUERY`, `GET_DEVICE_INFO`,
-`BoAlloc`, `BoMap` and `BoFree`. CPU mapping, imports, submission, fences and
-the A640 shader/PM4 backend are still missing. No device test is claimed.
+`GetStatus`, `GetTimestamp`, `CreateQueue`, `CloseQueue`, `BoAlloc`, `BoMap`,
+`BoCpuMap`, `BoCpuUnmap` and `BoFree`. Imports, submission, fences and the
+A640 shader/PM4 backend are still missing. No device test is claimed.
 The original host-build and research revisions are:
 
 - NativeMetal `349bfcfeed21fd55cd4c430c852b0ff76539a725`
@@ -67,7 +68,8 @@ driver:
 | `BoAlloc` | Allocate a local Native handle backed by a Sweet GEM handle; handles are never cast between ABIs. |
 | `BoMap` | Reserve the exact 4 KiB-aligned range once, with read-only or read/write permissions, non-writeback and outer-shareable. |
 | `Submit` | Model only: validate IB bounds, queue and IOVA. Kernel submission remains unsupported. |
-| `BoCpuMap` | Unsupported. A legacy GEM handle is not a Native CPU mapping token. |
+| `CreateQueue`, `CloseQueue` | Per-connection logical IDs 65–127; default queue 0 cannot be closed. The A640 has one ring. |
+| `BoCpuMap`, `BoCpuUnmap` | Use a leased 32-bit token, separate from both the GEM slot and the Native handle. |
 | `BoImport` | Reject generic caller-page imports; Sweet ABI1 has only the IOSurface-specific import path. |
 | `SubmitManifest` | Reject until per-page ownership and cache-generation tracking exists. |
 | `DeviceInfo` | Report A640 and the existing aperture; advertise no UBWC capability until an A6xx resource contract supplies verified values. |
@@ -97,12 +99,27 @@ CPU allocation, but only the requested bytes are mapped. The XNU preflight runs
 exercise the replayed dispatch, GEM methods and IOVA free list with simulated
 memory descriptors and PTE writes, including failed map rollback and slot reuse.
 
+Patch `0308` adds queue lifetime, `GetStatus` and `GetTimestamp`. The counters
+are global because Sweet shares a GPU address space. Faults remain observable
+after device loss. The 19.2 MHz GMU counter handles low-word rollover. Device
+info now uses the same UCHE trap address as `gpu_cp_hw_init`. No priority,
+preemption, status page or extra hardware ring is advertised. Before enabling
+submission, `CloseQueue` must also check for outstanding work on that queue.
+
+Patch `0309` adds CPU views for owned BOs. `BoCpuMap` may precede or follow
+`BoMap`. It reports the requested bytes; the backing descriptor is zeroed out
+to the CPU page boundary. A second lease shares the token. Unmap the IOKit
+view before `BoCpuUnmap`: XNU looks up the same descriptor on both paths.
+The last lease retires the token. `BoFree` returns busy with live leases.
+The replay test uses the driver's actual parameter switch and descriptor
+lookup with simulated register reads and reference-counted descriptors.
+
 The pinned NativeAdreno v2 wire header is mirrored at
 `xnu/gpu-abi/native_adreno_abi_v2.h` from UniXNU/Adreno740
 `0bd6c5e4528833401bd635224862c3f111587866` (MIT). Its fixed sizes, selector
 numbers and A640 `DeviceInfo` representation are compile-checked by
 `tools/raphael/test-native-adreno-abi-v2-layout.cpp`. The XNU workflow applies
-patches 0306 and 0307 with the kernel source, but the standalone NativeMetal host workflow
+patches 0306–0309 with the kernel source, but the standalone NativeMetal host workflow
 does not compile XNU. Passing these host checks does not establish that the
 NativeMetal backend can render on A640.
 
@@ -119,9 +136,8 @@ AIR-to-NIR/A740 backend and does not supply a finished NativeMetal A640 port.
 ## Port sequence
 
 1. Keep the existing A640 GPU initialization, SMMU and ring driver. Extend the
-   0307 BO bridge with validated submit and fence operations over the existing
-   A640 implementation. Preserve the
-   current ABI for existing clients.
+   queue and BO bridge with validated submit and fence operations over the
+   existing A640 implementation. Preserve the current ABI for existing clients.
 2. Build an A6xx backend and PM4 emitter using an exact pinned Mesa/Freedreno
    revision. Initially support only a small, explicit format and render
    feature set; reject unsupported methods instead of reporting A740

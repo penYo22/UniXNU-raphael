@@ -27,6 +27,10 @@ class Invalid(RuntimeError):
     pass
 
 
+class Busy(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class SweetDevice:
     """Facts read from SweetAdrenoABI, never guessed by the adapter."""
@@ -48,6 +52,8 @@ class Bo:
     iova: int = 0
     mapped: bool = False
     submitted: bool = False
+    cpu_token: int = 0
+    cpu_leases: int = 0
 
 
 @dataclass(frozen=True)
@@ -91,6 +97,20 @@ class RaphaelNativeAdrenoA640Adapter:
         self.sweet_to_native: Dict[int, int] = {}
         self.next_native_handle = (1 << 32) + 1
         self.next_sweet_handle = device.next_handle
+        self.next_cpu_token = 0x80000001
+        self.queues = {0}
+
+    def create_queue(self) -> int:
+        for q in range(65, 128):
+            if q not in self.queues:
+                self.queues.add(q)
+                return q
+        raise Busy("all Native queues are in use")
+
+    def close_queue(self, q: int) -> None:
+        if not q or q not in self.queues:
+            raise Invalid("cannot close a default or unowned queue")
+        self.queues.remove(q)
 
     def device_info(self) -> dict:
         # UBWC, bank-bit and coherent-WB values stay absent until the A6xx
@@ -98,6 +118,7 @@ class RaphaelNativeAdrenoA640Adapter:
         return {
             "chip_id": RAPHAEL_CHIP_ID,
             "gmem_bytes": RAPHAEL_GMEM_BYTES,
+            "uche_trap_base": 0x0001FFFFFFFFF000,
             "va_start": self.device.va_start,
             "va_size": self.device.va_size,
             "ubwc_version": 0,
@@ -158,14 +179,28 @@ class RaphaelNativeAdrenoA640Adapter:
         return request.iova
 
     def bo_cpu_map_token(self, native_handle: int) -> int:
-        self._bo(native_handle)
-        raise Unsupported("BoCpuMap needs a separate mapping token and lifetime tracking")
+        bo = self._bo(native_handle)
+        if not bo.cpu_leases:
+            if self.next_cpu_token > 0xFFFFFFFF:
+                raise Busy("map token space exhausted")
+            bo.cpu_token = self.next_cpu_token
+            self.next_cpu_token += 1
+        bo.cpu_leases += 1
+        return bo.cpu_token
+
+    def bo_cpu_unmap(self, native_handle: int, token: int) -> None:
+        bo = self._bo(native_handle)
+        if not token or token != bo.cpu_token:
+            raise Invalid("wrong mapping token")
+        if not bo.cpu_leases:
+            raise Busy("no mapping lease")
+        bo.cpu_leases -= 1
 
     def submit(self, request: NativeSubmit) -> List[SweetSubmitCommand]:
         if not 1 <= len(request.buffers) <= 128:
             raise Invalid("Submit must contain 1..128 command buffers")
-        if request.queue != 0:
-            raise Unsupported("Raphael has one Sweet ring; nonzero queues are not routable")
+        if request.queue not in self.queues:
+            raise Invalid("unknown Native queue")
         if request.scoped_import_count:
             raise Unsupported("scoped host imports need ownership tracking")
         if request.wait_fence > 0xFFFFFFFF:
@@ -195,6 +230,8 @@ class RaphaelNativeAdrenoA640Adapter:
 
     def bo_free(self, native_handle: int) -> None:
         bo = self._bo(native_handle)
+        if bo.cpu_leases:
+            raise Busy("BoFree requires all CPU leases to be released")
         if bo.submitted:
             raise Unsupported("BoFree after submit needs fence-aware lifetime tracking")
         del self.sweet_to_native[bo.sweet_handle]
@@ -224,6 +261,7 @@ def main() -> None:
     )
     info = adapter.device_info()
     assert info["chip_id"] == RAPHAEL_CHIP_ID
+    assert info["uche_trap_base"] == 0x0001FFFFFFFFF000
     assert info["ubwc_version"] == 0
     assert info["flags"] & NATIVE_DEVICE_CLIENT_IOVA
     assert not info["flags"] & NATIVE_DEVICE_CACHED_COHERENT
@@ -232,12 +270,21 @@ def main() -> None:
     bo = adapter.bo_alloc_v2(PAGE * 4)
     assert bo > 0xFFFFFFFF
     record = adapter.bos[bo]
+    token = adapter.bo_cpu_map_token(bo)
+    assert record.sweet_handle < token <= 0xFFFFFFFF and token != bo
+    assert adapter.bo_cpu_map_token(bo) == token
+    adapter.bo_cpu_unmap(bo, token)
+    expect(Busy, lambda: adapter.bo_free(bo), "second CPU lease must keep BO live")
+    adapter.bo_cpu_unmap(bo, token)
     adapter.bo_map(NativeMap(record.native_handle, 0x80010000, 1, 0, 2))
-    expect(Unsupported, lambda: adapter.bo_cpu_map_token(bo), "ABI1 slots are not CPU map tokens")
+    fresh = adapter.bo_cpu_map_token(bo)
+    expect(Invalid, lambda: adapter.bo_cpu_unmap(bo, token), "expired token")
+    adapter.bo_cpu_unmap(bo, fresh)
     expect(Invalid, lambda: adapter.bo_map(NativeMap(bo, 0x80020000, 3, 0, 2)), "no remap")
-    commands = adapter.submit(
-        NativeSubmit((NativeSubmitBuffer(record.native_handle, 0x80010000, 16),))
-    )
+    queue = adapter.create_queue()
+    assert queue >= 64
+    job = NativeSubmit((NativeSubmitBuffer(record.native_handle, 0x80010000, 16),), queue=queue)
+    commands = adapter.submit(job)
     assert commands == [SweetSubmitCommand(1, 0, 16)]
     expect(
         Unsupported,
@@ -255,12 +302,16 @@ def main() -> None:
         "writeback/inner-shareable must be rejected",
     )
     expect(
-        Unsupported,
+        Invalid,
         lambda: adapter.submit(
             NativeSubmit((NativeSubmitBuffer(record.native_handle, 0x80010000, 16),), queue=1)
         ),
-        "nonzero queue must be rejected",
+        "legacy queues cannot identify Native work",
     )
+    spare = adapter.create_queue()
+    adapter.close_queue(spare)
+    expect(Invalid, lambda: adapter.close_queue(spare), "cannot close a queue twice")
+    expect(Invalid, lambda: adapter.close_queue(0), "cannot close default queue")
     expect(
         Unsupported,
         lambda: adapter.bo_import(0x100000, PAGE),

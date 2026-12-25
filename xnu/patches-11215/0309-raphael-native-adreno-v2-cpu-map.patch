@@ -1,0 +1,185 @@
+raphael: lease NativeAdreno CPU mappings through clientMemoryForType
+
+Use a per-connection token index and retain the BO descriptor under the GPU
+lock for both IOKit map and unmap. The last lease retires the token. ABI1
+GEM slots and Native handles cannot be used in its place.
+
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -84,5 +84,17 @@ enum {
+ 	SweetNativeV2CreateQueue = 11,
+ 	SweetNativeV2CloseQueue = 12,
++	SweetNativeV2BoCpuMap = 13,
++	SweetNativeV2BoCpuUnmap = 14,
+ };
++struct sweet_native_v2_cpu_unmap {
++	uint64_t handle;
++	uint32_t token, reserved;
++};
++struct sweet_native_v2_cpu_reply {
++	uint32_t token, reserved;
++	uint64_t bytes;
++};
++static_assert(sizeof(sweet_native_v2_cpu_unmap) == 16, "NativeAdreno v2 CPU unmap ABI");
++static_assert(sizeof(sweet_native_v2_cpu_reply) == 16, "NativeAdreno v2 CPU map reply ABI");
+ struct sweet_native_v2_status {
+ 	uint64_t faults, suspends;
+@@ -124,4 +136,5 @@ struct sweet_gem {
+ 	uint64_t                  size;
+ 	uint64_t                  nativeHandle; /* zero for Sweet ABI1; protected with md by the GPU lock */
++	uint32_t                  cpuToken, cpuLeases;
+ 	uint64_t                  iova;
+ 	uint64_t                  vaLen;        /* what was taken from the allocator (size + tail + guard) */
+@@ -158,6 +171,9 @@ class SweetAdrenoUserClient : public IOUserClient {
+ 	bool              fClosed;
+ 	uint64_t          fNativeBase;
++	NativeAdrenoHandleIndex fCpuTokens; /* active Native map token -> GEM slot */
++	uint32_t          fLastCpuToken;
+ 
+ 	struct sweet_gem *gem(uint32_t handle);
++	struct sweet_gem *nativeGem(uint64_t handle);
+ 	struct sweet_gem *surfaceGem(SweetSurface *surface);
+ 	IOReturn copyIn(uint64_t addr, void *dst, size_t len);
+@@ -176,4 +192,5 @@ class SweetAdrenoUserClient : public IOUserClient {
+ 	IOReturn nativeV2Bo(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args);
+ 	IOReturn nativeV2Queue(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args);
++	IOReturn nativeV2Cpu(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args);
+ 
+ public:
+@@ -312,4 +329,5 @@ void
+ SweetAdrenoUserClient::free()
+ {
++	fCpuTokens.release();
+ 	fSurfaceIndex.release();
+ 	if (fGems != NULL) {
+@@ -359,4 +377,15 @@ SweetAdrenoUserClient::gem(uint32_t handle)
+ }
+ 
++/* GPU lock held. The slot alone never authorizes access after reuse. */
++struct sweet_gem *
++SweetAdrenoUserClient::nativeGem(uint64_t handle)
++{
++	if (!handle || fGems == NULL) {
++		return NULL;
++	}
++	struct sweet_gem *g = &fGems[handle % GEM_MAX];
++	return g->md && g->nativeHandle == handle ? g : NULL;
++}
++
+ /* Official handle index applied to the remaining linear IOSurface lookup, not the already O(1) GEM handle path. */
+ struct sweet_gem *
+@@ -464,4 +493,8 @@ void
+ SweetAdrenoUserClient::releaseGem(struct sweet_gem *g)
+ {
++	if (g->cpuLeases) { /* clientClose with outstanding leases */
++		fCpuTokens.erase(g->cpuToken);
++		g->cpuLeases = 0;
++	}
+ 	if (g->surface != NULL) {
+ 		fSurfaceIndex.erase((uint64_t)(uintptr_t)g->surface);
+@@ -1247,8 +1280,25 @@ IOReturn
+ SweetAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+ {
+-	IOReturn ret = kIOReturnBadArgument;
++	if (memory == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*memory = NULL;
++	if (options == NULL) {
++		return kIOReturnBadArgument;
++	}
+ 
+ 	sweet_gpu_lock();
+-	struct sweet_gem *g = gem(type);
++	IOReturn ret = fClosed ? kIOReturnNotReady : kIOReturnBadArgument;
++	struct sweet_gem *g = NULL;
++	if (!fClosed && (type & 0x80000000u)) {
++		/* XNU asks for the same descriptor on IOConnectMapMemory and IOConnectUnmapMemory. */
++		uint32_t i = fCpuTokens.find(type);
++		if (i < GEM_MAX && fGems && fGems[i].nativeHandle && fGems[i].cpuLeases &&
++		    fGems[i].cpuToken == type && fGems[i].md) {
++			g = &fGems[i];
++		}
++	} else if (!fClosed) {
++		g = gem(type);
++	}
+ 	if (g != NULL) {
+ 		g->md->retain();
+@@ -1312,4 +1362,53 @@ SweetAdrenoUserClient::nativeV2Queue(uint32_t method, const void *input, size_t
+ }
+ 
++IOReturn
++SweetAdrenoUserClient::nativeV2Cpu(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args)
++{
++	const bool map = method == SweetNativeV2BoCpuMap;
++	sweet_native_v2_cpu_unmap req = {};
++	sweet_native_v2_cpu_reply reply = {};
++	if (in != (map ? sizeof(req.handle) : sizeof(req)) ||
++	    args->structureOutputSize != (map ? sizeof(reply) : 0) || (map && !args->structureOutput)) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(&req, input, in);
++	if (req.reserved || (!map && !req.token)) {
++		return kIOReturnBadArgument;
++	}
++	sweet_gpu_lock();
++	IOReturn ret = kIOReturnSuccess;
++	struct sweet_gem *g = nativeGem(req.handle);
++	if (fClosed || (map && !sweet_gpu_ready())) {
++		ret = kIOReturnNotReady;
++	} else if (!g || (!map && req.token != g->cpuToken)) {
++		ret = kIOReturnBadArgument;
++	} else if (!map) {
++		if (!g->cpuLeases) {
++			ret = kIOReturnBusy;
++		} else if (--g->cpuLeases == 0) {
++			fCpuTokens.erase(g->cpuToken);
++		}
++	} else if (g->cpuLeases == UINT32_MAX || (!g->cpuLeases && fLastCpuToken == UINT32_MAX)) {
++		ret = kIOReturnNoResources;
++	} else {
++		if (!g->cpuLeases) {
++			/* Never recycle a token on this connection, even when the same slot is reused. */
++			const uint32_t token = fLastCpuToken ? fLastCpuToken + 1 : 0x80000001u;
++			if ((!fLastCpuToken && !fCpuTokens.allocate()) || !fCpuTokens.insert(token, req.handle % GEM_MAX)) {
++				ret = kIOReturnNoMemory;
++			} else {
++				g->cpuToken = fLastCpuToken = token;
++			}
++		}
++		if (ret == kIOReturnSuccess) {
++			++g->cpuLeases;
++			reply.token = g->cpuToken;
++			reply.bytes = g->size;
++		}
++	}
++	sweet_gpu_unlock();
++	return ret == kIOReturnSuccess && map ? adreno_out(args, &reply, sizeof(reply)) : ret;
++}
++
+ IOReturn
+ SweetAdrenoUserClient::nativeV2Bo(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args)
+@@ -1367,8 +1466,10 @@ SweetAdrenoUserClient::nativeV2Bo(uint32_t method, const void *input, size_t in,
+ 	if (fClosed || fGems == NULL || !sweet_gpu_ready()) {
+ 		ret = kIOReturnNotReady;
+-	} else if (request.handle != 0) {
+-		struct sweet_gem *g = &fGems[request.handle % GEM_MAX];
+-		if (g->md != NULL && g->nativeHandle == request.handle) {
+-			if (method == SweetNativeV2BoFree) {
++	} else {
++		struct sweet_gem *g = nativeGem(request.handle);
++		if (g != NULL) {
++			if (method == SweetNativeV2BoFree && g->cpuLeases) {
++				ret = kIOReturnBusy;
++			} else if (method == SweetNativeV2BoFree) {
+ 				releaseGem(g);
+ 				ret = kIOReturnSuccess;
+@@ -1443,4 +1544,7 @@ SweetAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 			uint32_t method = 0;
+ 			memcpy(&method, (const uint8_t *)args->structureInput + sizeof(magic), sizeof(method));
++			if (method == SweetNativeV2BoCpuMap || method == SweetNativeV2BoCpuUnmap) {
++				return nativeV2Cpu(method, (const uint8_t *)args->structureInput + header, in - header, args);
++			}
+ 			if (method == SweetNativeV2CreateQueue || method == SweetNativeV2CloseQueue) {
+ 				return nativeV2Queue(method, (const uint8_t *)args->structureInput + header, in - header, args);

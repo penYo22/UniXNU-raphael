@@ -1,0 +1,189 @@
+raphael: expose NativeAdreno queues, status and GPU time on the A640 ring
+
+Keep Native IDs outside the ABI1 range. Read the existing fault and suspend
+counters even on loss, and report the UCHE address programmed at bring-up.
+Sample the GMU counter across a possible low-word rollover.
+
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -328,4 +328,6 @@ enum { CC_AHB, CC_CX_GMU, CC_CXO, CC_CX_SNOC_DVM, CC_CX_APB, CC_CXO_AON, CC_GX_G
+ #define A6XX_UCHE_WRITE_THRU_BASE 0x0e07
+ #define A6XX_UCHE_TRAP_BASE     0x0e09
++extern const uint64_t sweet_gpu_uche_trap_base;
++const uint64_t sweet_gpu_uche_trap_base = 0x0001fffffffff000ull;
+ #define A6XX_UCHE_GMEM_RANGE_MIN 0x0e0b
+ #define A6XX_UCHE_GMEM_RANGE_MAX 0x0e0d
+@@ -3257,6 +3259,6 @@ gpu_cp_hw_init(void)
+ 	gpu_w(A6XX_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffffu);
+ 	gpu_w64(A6XX_UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
+-	gpu_w64(A6XX_UCHE_TRAP_BASE, 0x0001fffffffff000ull);
+-	gpu_w64(A6XX_UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
++	gpu_w64(A6XX_UCHE_TRAP_BASE, sweet_gpu_uche_trap_base);
++	gpu_w64(A6XX_UCHE_WRITE_THRU_BASE, sweet_gpu_uche_trap_base);
+ 	gpu_w64(A6XX_UCHE_GMEM_RANGE_MIN, 0x100000);
+ 	gpu_w64(A6XX_UCHE_GMEM_RANGE_MAX, 0x100000 + 0x100000 - 1);
+@@ -3742,8 +3744,14 @@ sweet_gpu_param(uint32_t which, uint64_t *value)
+ 	case 3:  *value = gb->chipid; return true;              /* CHIP_ID: 0x06030001 Poco F1, 0x06040001 raphael */
+ 	case 4:  *value = (uint64_t)gpu_levels[a630_level_max].mhz * 1000000ull; return true;   /* MAX_FREQ (sweetgpumax cap) */
+-	case 5:  /* TIMESTAMP: the GMU always-on counter (19.2 MHz), what Linux a6xx_get_timestamp reads; the CP's own
+-	          * copy read over AHB did not advance on hardware (docs/GPU_KERNEL.md) */
+-		*value = (uint64_t)gpu_rd(gmu, GMU_AO_COUNTER_L) | ((uint64_t)gpu_rd(gmu, GMU_AO_COUNTER_H) << 32);
++	case 5: { /* 19.2 MHz GMU counter. Re-read the low word if it rolled over between reads. */
++		uint32_t before = gpu_rd(gmu, GMU_AO_COUNTER_H);
++		uint32_t low = gpu_rd(gmu, GMU_AO_COUNTER_L);
++		uint32_t high = gpu_rd(gmu, GMU_AO_COUNTER_H);
++		if (before != high) {
++			low = gpu_rd(gmu, GMU_AO_COUNTER_L);
++		}
++		*value = ((uint64_t)high << 32) | low;
+ 		return true;
++	}
+ 	case 6:  *value = 0x100000; return true;                /* GMEM_BASE */
+ 	case 7:  *value = 1; return true;                       /* PRIORITIES */
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -44,4 +44,5 @@ extern "C" {
+ bool sweet_gpu_ready(void);
+ bool sweet_gpu_param(uint32_t which, uint64_t *value);
++extern const uint64_t sweet_gpu_uche_trap_base;
+ bool sweet_gpu_iova_alloc(uint64_t size, uint64_t *iova, uint64_t *taken);
+ bool sweet_gpu_iova_reserve(uint64_t iova, uint64_t size);
+@@ -79,5 +80,13 @@ enum {
+ 	SweetNativeV2BoMap = 3,
+ 	SweetNativeV2BoFree = 4,
++	SweetNativeV2GetTimestamp = 7,
++	SweetNativeV2GetStatus = 8,
++	SweetNativeV2CreateQueue = 11,
++	SweetNativeV2CloseQueue = 12,
+ };
++struct sweet_native_v2_status {
++	uint64_t faults, suspends;
++};
++static_assert(sizeof(sweet_native_v2_status) == 16, "NativeAdreno v2 status ABI");
+ struct sweet_native_v2_bo_alloc {
+ 	uint64_t bytes;
+@@ -145,4 +154,5 @@ class SweetAdrenoUserClient : public IOUserClient {
+ 	uint32_t          fNextGem;
+ 	uint64_t          fQueues;      /* bit n = submitqueue id n open (id 0 = default, always) */
++	uint64_t          fNativeQueues; /* logical queues on the same ring, IDs above the ABI1 range */
+ 	uint32_t          fLastFence;   /* last submission of this client */
+ 	bool              fClosed;
+@@ -165,4 +175,5 @@ class SweetAdrenoUserClient : public IOUserClient {
+ 	IOReturn boSync(struct sweet_gpu_bo_sync *r);
+ 	IOReturn nativeV2Bo(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args);
++	IOReturn nativeV2Queue(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args);
+ 
+ public:
+@@ -315,4 +326,5 @@ SweetAdrenoUserClient::clientClose(void)
+ 	if (!fClosed) {
+ 		fClosed = true;
++		fNativeQueues = 0;
+ 		IOLockLock(gClientsLock);
+ 		for (unsigned i = 0; i < 32; i++) {
+@@ -1263,4 +1275,41 @@ adreno_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+ }
+ 
++IOReturn
++SweetAdrenoUserClient::nativeV2Queue(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args)
++{
++	const bool create = method == SweetNativeV2CreateQueue;
++	uint64_t id = 0;
++	if (in != sizeof(id) || args->structureOutputSize != (create ? sizeof(id) : 0) ||
++	    (create && args->structureOutput == NULL)) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(&id, input, sizeof(id));
++	/* Queue zero is implicit. Never accept or return a Sweet submitqueue ID. */
++	if (create ? id != 0 : (id <= QUEUE_IDS || id >= 2 * QUEUE_IDS)) {
++		return kIOReturnBadArgument;
++	}
++	sweet_gpu_lock();
++	IOReturn ret = kIOReturnNotReady;
++	if (!fClosed && (!create || sweet_gpu_ready())) {
++		if (create) {
++			ret = kIOReturnNoResources;
++			for (uint32_t i = 1; i < QUEUE_IDS; ++i) {
++				if (!(fNativeQueues & (1ull << i))) {
++					fNativeQueues |= 1ull << i;
++					id = QUEUE_IDS + i;
++					ret = kIOReturnSuccess;
++					break;
++				}
++			}
++		} else {
++			const uint64_t bit = 1ull << (id - QUEUE_IDS);
++			ret = (fNativeQueues & bit) ? kIOReturnSuccess : kIOReturnBadArgument;
++			fNativeQueues &= ~bit;
++		}
++	}
++	sweet_gpu_unlock();
++	return ret == kIOReturnSuccess && create ? adreno_out(args, &id, sizeof(id)) : ret;
++}
++
+ IOReturn
+ SweetAdrenoUserClient::nativeV2Bo(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args)
+@@ -1394,9 +1443,13 @@ SweetAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 			uint32_t method = 0;
+ 			memcpy(&method, (const uint8_t *)args->structureInput + sizeof(magic), sizeof(method));
++			if (method == SweetNativeV2CreateQueue || method == SweetNativeV2CloseQueue) {
++				return nativeV2Queue(method, (const uint8_t *)args->structureInput + header, in - header, args);
++			}
+ 			if (method == SweetNativeV2BoAlloc || method == SweetNativeV2BoMap ||
+ 			    method == SweetNativeV2BoFree) {
+ 				return nativeV2Bo(method, (const uint8_t *)args->structureInput + header, in - header, args);
+ 			}
+-			if (method != probe_method && method != query_method && method != device_info_method) {
++			if (method != probe_method && method != query_method && method != device_info_method &&
++			    method != SweetNativeV2GetTimestamp && method != SweetNativeV2GetStatus) {
+ 				return kIOReturnUnsupported;
+ 			}
+@@ -1407,4 +1460,24 @@ SweetAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 				return args->structureOutputSize == 0 ? kIOReturnSuccess : kIOReturnBadArgument;
+ 			}
++			if (method == SweetNativeV2GetStatus || method == SweetNativeV2GetTimestamp) {
++				const bool status = method == SweetNativeV2GetStatus;
++				sweet_native_v2_status counts = {};
++				uint64_t ticks = 0;
++				if (args->structureOutput == NULL ||
++				    args->structureOutputSize != (status ? sizeof(counts) : sizeof(ticks))) {
++					return kIOReturnBadArgument;
++				}
++				/* Fault counts remain readable after a loss. Only a live GPU may read the GMU timer. */
++				sweet_gpu_lock();
++				const bool ok = !fClosed && (status ?
++				    (sweet_gpu_param(SWEET_MSM_PARAM_FAULTS, &counts.faults) &&
++				    sweet_gpu_param(SWEET_MSM_PARAM_SUSPENDS, &counts.suspends)) :
++				    (sweet_gpu_ready() && sweet_gpu_param(SWEET_MSM_PARAM_TIMESTAMP, &ticks)));
++				sweet_gpu_unlock();
++				if (!ok) {
++					return kIOReturnNotReady;
++				}
++				return status ? adreno_out(args, &counts, sizeof(counts)) : adreno_out(args, &ticks, sizeof(ticks));
++			}
+ 			const size_t output_size = method == query_method ?
+ 			    sizeof(sweet_native_abi_params) : sizeof(sweet_native_abi_device_info);
+@@ -1446,4 +1519,5 @@ SweetAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 			reply.gmem_bytes = (uint32_t)gmem_bytes;
+ 			reply.gmem_base = gmem_base;
++			reply.uche_trap_base = sweet_gpu_uche_trap_base;
+ 			reply.va_start = va_start;
+ 			reply.va_size = va_size;
+diff --git a/iokit/Kernel/arm/SweetAdrenoABI.h b/iokit/Kernel/arm/SweetAdrenoABI.h
+--- a/iokit/Kernel/arm/SweetAdrenoABI.h
++++ b/iokit/Kernel/arm/SweetAdrenoABI.h
+@@ -256,10 +256,10 @@ struct sweet_gpu_debug {
+ #define SWEET_MSM_PARAM_CHIP_ID         0x03    /* 0x06030001 */
+ #define SWEET_MSM_PARAM_MAX_FREQ        0x04    /* 710000000 (the GPU runs at 257 MHz until DCVS is implemented) */
+-#define SWEET_MSM_PARAM_TIMESTAMP       0x05    /* CP_ALWAYS_ON_COUNTER, 19.2 MHz */
++#define SWEET_MSM_PARAM_TIMESTAMP       0x05    /* GMU always-on counter, 19.2 MHz */
+ #define SWEET_MSM_PARAM_GMEM_BASE       0x06    /* 0x100000 */
+ #define SWEET_MSM_PARAM_PRIORITIES      0x07    /* 1 */
+ #define SWEET_MSM_PARAM_PP_PGTABLE      0x08    /* 0: one address space for everybody */
+-#define SWEET_MSM_PARAM_FAULTS          0x09    /* 0 */
+-#define SWEET_MSM_PARAM_SUSPENDS        0x0a    /* 0 */
++#define SWEET_MSM_PARAM_FAULTS          0x09    /* device hangs and SMMU faults */
++#define SWEET_MSM_PARAM_SUSPENDS        0x0a    /* device suspend count */
+ #define SWEET_MSM_PARAM_VA_START        0x0e    /* 0x80000000 */
+ #define SWEET_MSM_PARAM_VA_SIZE         0x0f    /* 0x80000000 */

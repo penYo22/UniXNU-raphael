@@ -452,13 +452,17 @@ def native_bo_test(tmp, cpp, gpu, compiler, flags, repo):
             gpu[gpu.index('static struct {\n\tuint64_t start, size;'):gpu.index('extern void SweetAdrenoPublish(')],
             cpp[cpp.index('#define GEM_MAX '):cpp.index('class SweetAdreno630 :')],
             method(cpp, 'class SweetAdrenoUserClient : public IOUserClient') + ';']
-    for fn in ('bool\nsweet_gpu_iova_alloc(', 'bool\nsweet_gpu_iova_reserve(', 'void\nsweet_gpu_iova_free('):
+    code.append(next(line for line in gpu.splitlines() if line.startswith('const uint64_t sweet_gpu_uche_trap_base =')))
+    for fn in ('bool\nsweet_gpu_ready(', 'bool\nsweet_gpu_param(', 'bool\nsweet_gpu_iova_alloc(',
+               'bool\nsweet_gpu_iova_reserve(', 'void\nsweet_gpu_iova_free('):
         code.append(method(gpu, fn))
     for fn in ('bool\nSweetAdrenoUserClient::initWithTask(', 'void\nSweetAdrenoUserClient::free()',
                'IOReturn\nSweetAdrenoUserClient::clientClose(', 'struct sweet_gem *\nSweetAdrenoUserClient::gem(',
+               'struct sweet_gem *\nSweetAdrenoUserClient::nativeGem(', 'IOReturn\nSweetAdrenoUserClient::clientMemoryForType(',
                'void\nSweetAdrenoUserClient::releaseGem(', 'IOReturn\nSweetAdrenoUserClient::mapGem(',
                'IOReturn\nSweetAdrenoUserClient::gemNew(', 'IOReturn\nSweetAdrenoUserClient::gemInfo(',
-               'static IOReturn\nadreno_out(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Bo(',
+               'static IOReturn\nadreno_out(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Queue(',
+               'IOReturn\nSweetAdrenoUserClient::nativeV2Cpu(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Bo(',
                'IOReturn\nSweetAdrenoUserClient::externalMethod('):
         code.append(method(cpp, fn).replace('__asm__ volatile ("dsb sy" ::: "memory");', ''))
     (tmp / 'sweet-bo.inc').write_text('\n'.join(code))
