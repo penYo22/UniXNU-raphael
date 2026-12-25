@@ -446,23 +446,33 @@ extern "C" int gate(unsigned fence, unsigned us, bool scanout, bool fresh) {
 
 
 def native_bo_test(tmp, cpp, gpu, compiler, flags, repo):
-    # Compile the actual client declarations, BO methods and aperture allocator.
-    # Only the unrelated ABI1 CPU-fini barrier needs an ARM instruction stub.
+    # Replay the ring producer as well as its caller. Replace ARM barriers only on the host.
+    ring = gpu[gpu.index('#define CP_GPU_VA '):gpu.index('static vm_offset_t cp_memory;')]
+    ring += gpu[gpu.index('static struct {', gpu.index('#define PTP_PAGES ')):gpu.index('static bool a630_kept;')]
+    (tmp / 'sweet-ring.inc').write_text(ring)
     code = [gpu[gpu.index('#define GVM_BASE '):gpu.index('#define PTP_TABLE ')],
             gpu[gpu.index('static struct {\n\tuint64_t start, size;'):gpu.index('extern void SweetAdrenoPublish(')],
             cpp[cpp.index('#define GEM_MAX '):cpp.index('class SweetAdreno630 :')],
             method(cpp, 'class SweetAdrenoUserClient : public IOUserClient') + ';']
     code.append(next(line for line in gpu.splitlines() if line.startswith('const uint64_t sweet_gpu_uche_trap_base =')))
-    for fn in ('bool\nsweet_gpu_ready(', 'bool\nsweet_gpu_param(', 'bool\nsweet_gpu_iova_alloc(',
+    for fn in ('uint64_t\nsweet_gpu_fence_ticket(', 'static void\ngpu_next_fence(',
+               'bool\nsweet_gpu_ready(', 'bool\nsweet_gpu_param(', 'bool\nsweet_gpu_iova_alloc(',
                'bool\nsweet_gpu_iova_reserve(', 'void\nsweet_gpu_iova_free('):
         code.append(method(gpu, fn))
+    for fn in ('static uint32_t\npm4_parity(', 'static uint32_t\npkt7(', 'static void\nring_emit(',
+               'static void\nring_flush(', 'static void\nring_time(', 'uint32_t\nsweet_gpu_fence_last(',
+               'bool\nsweet_gpu_fence_done(', 'bool\nsweet_gpu_check_fault(',
+               'void\nsweet_gpu_mark_lost(', 'uint32_t\nsweet_gpu_submit('):
+        code.append(method(gpu, fn).replace('__asm__ volatile ("dsb sy" ::: "memory");', '')
+                                   .replace('__asm__ volatile ("dmb oshld" ::: "memory");', ''))
     for fn in ('bool\nSweetAdrenoUserClient::initWithTask(', 'void\nSweetAdrenoUserClient::free()',
                'IOReturn\nSweetAdrenoUserClient::clientClose(', 'struct sweet_gem *\nSweetAdrenoUserClient::gem(',
                'struct sweet_gem *\nSweetAdrenoUserClient::nativeGem(', 'IOReturn\nSweetAdrenoUserClient::clientMemoryForType(',
                'void\nSweetAdrenoUserClient::releaseGem(', 'IOReturn\nSweetAdrenoUserClient::mapGem(',
                'IOReturn\nSweetAdrenoUserClient::gemNew(', 'IOReturn\nSweetAdrenoUserClient::gemInfo(',
                'static IOReturn\nadreno_out(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Queue(',
-               'bool\nSweetAdrenoUserClient::waitFence(', 'bool\nSweetAdrenoUserClient::nativeBusy(',
+               'bool\nSweetAdrenoUserClient::waitFence(', 'static bool\nnative_ticket_done(',
+               'bool\nSweetAdrenoUserClient::nativeBusy(',
                'IOReturn\nSweetAdrenoUserClient::nativeWait(', 'IOReturn\nSweetAdrenoUserClient::nativeSubmit(',
                'IOReturn\nSweetAdrenoUserClient::nativeV2Cpu(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Bo(',
                'IOReturn\nSweetAdrenoUserClient::externalMethod('):

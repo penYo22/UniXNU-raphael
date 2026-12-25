@@ -77,24 +77,58 @@ struct IOMemoryDescriptor {
     void release() { assert(refs); if (!--refs) { --live; delete this; } }
 };
 using IOBufferMemoryDescriptor = IOMemoryDescriptor;
-static struct { bool ready = true, lost = false; uint32_t hangs = 0; } a630_dev;
+#include "sweet-ring.inc"
+using vm_offset_t = uintptr_t;
+static uint32_t cpWords[(SCRATCH_OFF + SCRATCH_SIZE) / 4];
+static vm_offset_t cp_memory = reinterpret_cast<uintptr_t>(cpWords);
+static uint32_t &completed = cpWords[(SCRATCH_OFF + SCRATCH_FENCE) / 4];
+static uint32_t &issued = a630_dev.seqno;
+static unsigned ring_wptr = RING_SIZE / 4 - 7, hwWptr = ring_wptr, epoch;
+static bool ringFull, fault, recover = true, gxOn = true, a630_awake = true, a630_stamps;
+static uint64_t a630_last_active, now;
 static struct { bool a640; uint32_t chipid; } board{true, 0x06040001}, *gb = &board;
 static struct { unsigned mhz; } gpu_levels[] = {{710}};
 static uint32_t a630_level_max, a630_suspends;
-enum { gmu, GMU_AO_COUNTER_H, GMU_AO_COUNTER_L };
+enum { gmu, GMU_AO_COUNTER_H, GMU_AO_COUNTER_L, GMU_AO_AHB_FENCE_CTRL, GMU_AHB_FENCE_STATUS,
+       GMU_RPMH_POWER_STATE, cc, GPUCC_GX_GDSCR, smmu_base, CP_CB, SMMU_CB_FSR,
+       A6XX_CP_RB_RPTR, A6XX_CP_RB_WPTR, A6XX_CP_ALWAYS_ON_COUNTER, SMMU_CB_FAR, SMMU_CB_FSYNR0 };
+static unsigned SMMU_CB(unsigned id) { return id; }
 static uint64_t timer;
 static uint32_t gpu_rd(unsigned base, unsigned reg) {
-    assert(gpuLock.held && base == gmu && !a630_dev.lost);
+    assert(gpuLock.held && !a630_dev.lost);
+    if (base == cc && reg == GPUCC_GX_GDSCR) return gxOn;
+    if (base == smmu_base + CP_CB) {
+        if (reg == SMMU_CB_FSR) return fault ? 2 : 0;
+        assert(fault && (reg == SMMU_CB_FAR || reg == SMMU_CB_FAR + 4 || reg == SMMU_CB_FSYNR0));
+        return 0;
+    }
+    assert(base == gmu);
+    if (reg == GMU_AO_AHB_FENCE_CTRL || reg == GMU_AHB_FENCE_STATUS || reg == GMU_RPMH_POWER_STATE) return 0;
     assert(reg == GMU_AO_COUNTER_H || reg == GMU_AO_COUNTER_L);
     const uint64_t ticks = timer++;
     return reg == GMU_AO_COUNTER_H ? uint32_t(ticks >> 32) : uint32_t(ticks);
 }
-static unsigned issued = 100, completed = 100, epoch;
-static bool ringFull;
-static uint64_t now;
 static std::function<void()> onWait;
-static std::vector<uint64_t> ibs;
-static std::vector<uint32_t> lengths;
+static std::vector<uint32_t> published;
+static void gpu_wr(unsigned base, unsigned reg, unsigned value) {
+    assert(gpuLock.held && fault && base == smmu_base + CP_CB && reg == SMMU_CB_FSR && value == 2);
+    fault = false;
+}
+static bool gx_is_on(unsigned v) { return v != 0; }
+static bool gpu_resume() { std::abort(); }
+static void delay(unsigned us) { assert(gpuLock.held); now += us * 1000ull; }
+static unsigned gpu_r(unsigned reg) {
+    assert(gpuLock.held && (reg == A6XX_CP_RB_WPTR || reg == A6XX_CP_RB_RPTR));
+    return reg == A6XX_CP_RB_RPTR && ringFull ? (hwWptr + 1) % (RING_SIZE / 4) : hwWptr;
+}
+static void gpu_w(unsigned reg, unsigned value) {
+    assert(gpuLock.held && reg == A6XX_CP_RB_WPTR && value < RING_SIZE / 4 && !ringFull);
+    published.clear();
+    while (hwWptr != value) {
+        published.push_back(cpWords[RING_OFF / 4 + hwWptr]);
+        hwWptr = (hwWptr + 1) % (RING_SIZE / 4);
+    }
+}
 constexpr uint64_t NSEC_PER_SEC = 1000000000, NSEC_PER_USEC = 1000;
 static uint64_t mach_absolute_time() { return now; }
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *out) { *out = n; }
@@ -104,19 +138,14 @@ static void delay_for_interval(unsigned n, uint64_t unit) {
     if (onWait) { auto fn = std::move(onWait); onWait = {}; fn(); }
 }
 static void IOSleep(unsigned ms) { delay_for_interval(ms, NSEC_PER_MSEC); }
-static void sweet_gpu_mark_lost() { std::abort(); }
-static void sweet_gpu_report(const char *) { std::abort(); }
-static bool sweet_gpu_check_fault() { return false; }
-static uint32_t sweet_gpu_epoch() { assert(gpuLock.held); return epoch; }
-static bool sweet_gpu_fence_done(uint32_t fence) { assert(gpuLock.held); return int32_t(completed - fence) >= 0; }
-static unsigned sweet_gpu_fence_last() { return issued; }
-static uint32_t sweet_gpu_submit(const uint64_t *va, const uint32_t *dw, unsigned count) {
-    assert(gpuLock.held && count && count <= 128);
-    if (ringFull) return 0;
-    ibs.assign(va, va + count);
-    lengths.assign(dw, dw + count);
-    return ++issued;
+static bool sweet_gpu_recover(const char *) {
+    if (!recover) return false;
+    ++epoch;
+    completed = issued;
+    return true;
 }
+static void sweet_gpu_report(const char *) { assert(gpuLock.held); }
+static uint32_t sweet_gpu_epoch() { assert(gpuLock.held); return epoch; }
 static void sweet_gpu_debug(uint32_t *) { std::abort(); }
 static void sweet_gpu_cache_sync(void *, size_t) {}
 static void sweet_gpu_vm_flush() { assert(gpuLock.held); }
@@ -133,8 +162,11 @@ static void sweet_gpu_vm_unmap(uint64_t va, uint64_t n) {
     for (uint64_t off = 0; off < n; off += 4096) pages.erase(va + off);
 }
 
-// The allocator's only printf reports a lost range; fail the test on that path.
-#define printf(...) std::abort()
+// Permit the initial submit traces, but no lost ranges or invalid IB diagnostics.
+static void trace(const char *format, ...) {
+    assert(std::strstr(format, "SWEET GPU: submit %u:") || (fault && std::strstr(format, "SMMU CB%u FAULT")));
+}
+#define printf trace
 #include "sweet-bo.inc"
 #undef printf
 
@@ -146,6 +178,8 @@ IOReturn SweetAdrenoUserClient::boSync(sweet_gpu_bo_sync *) { std::abort(); }
 
 int main() {
     static_assert(sizeof(SweetAdrenoUserClient) <= 16384, "user client grew beyond one page");
+    a630_dev.ready = true;
+    issued = completed = 100;
     gClientsLock = &pidLock;
     gvm_free[0] = {GVM_BASE, GVM_END - GVM_BASE};
     gvm_nfree = 1;
@@ -156,9 +190,10 @@ int main() {
     test_fail_alloc = false;
     SweetAdrenoUserClient client{};
     assert(client.initWithTask(1, nullptr, 0));
+    auto *connection = &client;
     auto call = [&](uint32_t sel, const void *in, size_t n, void *out, size_t cap) {
         IOExternalMethodArguments args{in, n, out, cap};
-        auto ret = client.externalMethod(sel, &args, nullptr, nullptr, nullptr);
+        auto ret = connection->externalMethod(sel, &args, nullptr, nullptr, nullptr);
         assert(!gpuLock.held && !pidLock.held);
         return ret;
     };
@@ -226,7 +261,7 @@ int main() {
     auto view = [&](uint32_t token, IOReturn expected = kIOReturnSuccess) {
         IOOptionBits options = ~0u;
         IOMemoryDescriptor *md = nullptr;
-        assert(client.clientMemoryForType(token, &options, &md) == expected && !gpuLock.held);
+        assert(connection->clientMemoryForType(token, &options, &md) == expected && !gpuLock.held);
         assert(expected ? !md : (md && md->refs >= 2 && options == 0));
         return md;
     };
@@ -296,7 +331,6 @@ int main() {
     assert(beginCpu(legacy.handle, cpu) == kIOReturnBadArgument);
     view(legacy.handle)->release();
     close.handle = legacy.handle;
-    assert(!call(SWEET_GPU_SEL_GEM_CLOSE, &close, sizeof(close), nullptr, 0));
     assert(!endCpu(next, again.token));
     struct { Header h; NativeAdrenoAbiSubmit req; } job{{magic, NativeAdrenoMethodSubmit}, {}};
     NativeAdrenoAbiSubmitReply ticket{};
@@ -311,22 +345,37 @@ int main() {
     job.req.queue = firstQueue;
     job.req.buffers[0] = {next, GVM_END - 8192, 16};
     job.req.buffers[1] = {next, GVM_END - 4, 8};
-    assert(submitJob() == kIOReturnBadArgument && ibs.empty());
+    assert(submitJob() == kIOReturnBadArgument && published.empty());
     job.req.buffers[1] = {next, UINT64_MAX - 3, 8};
-    assert(submitJob() == kIOReturnBadArgument && ibs.empty());
+    assert(submitJob() == kIOReturnBadArgument && published.empty());
     job.req.buffers[1] = {first, GVM_END - 8064, 8};
-    assert(submitJob() == kIOReturnBadArgument && ibs.empty());
+    assert(submitJob() == kIOReturnBadArgument && published.empty());
     job.req.buffers[1].handle = next;
     job.req.reserved = NativeAdrenoSubmitScopedImports | 1;
-    assert(submitJob() == kIOReturnUnsupported && ibs.empty());
+    assert(submitJob() == kIOReturnUnsupported && published.empty());
     job.req.reserved = 0;
+    // A legacy mapping could be moved or released during a Native submission.
+    assert(submitJob() == kIOReturnBusy && published.empty());
+    assert(!call(SWEET_GPU_SEL_GEM_CLOSE, &close, sizeof(close), nullptr, 0));
+    gxOn = false;
+    assert(submitJob() == kIOReturnNoResources && !ticket.fence && published.empty());
+    gxOn = true;
     ringFull = true;
-    assert(submitJob() == kIOReturnNoResources && !ticket.fence && ibs.empty());
+    assert(submitJob() == kIOReturnIOError && !ticket.fence && published.empty());
+    assert(issued == 100 && epoch == 1 && !a630_dev.lost && a630_dev.hangs == 2);
     ringFull = false;
     assert(!submitJob() && ticket.fence == issued);
-    assert(ibs.size() == 2 && ibs[0] == GVM_END - 8192 && ibs[1] == GVM_END - 8064);
-    assert(lengths[0] == 4 && lengths[1] == 2);
+    // PM4 type-7 packets as observed at WPTR, including an IB straddling the physical ring end.
+    const std::vector<uint32_t> expected = {
+        0x70460001, 24, 0x70460001, 25,
+        0x70bf8003, 0xffffe000, 0, 4, 0x70bf8003, 0xffffe080, 0, 2,
+        0x70460004, 0x80000004, 0x40030200, 0, issued
+    };
+    assert(published == expected && hwWptr == 10);
     assert(wait(issued) == kIOReturnTimeout && wait(issued + (1ull << 32)) == kIOReturnBadArgument);
+    legacy = {4096, 0, 0};
+    assert(call(SWEET_GPU_SEL_GEM_NEW, &legacy, sizeof(legacy), &legacy, sizeof(legacy)) == kIOReturnBusy);
+    assert(!legacy.handle && pages.size() == 2 && live == 1);
     assert(closeQueue(firstQueue) == kIOReturnBusy && drop(next) == kIOReturnBusy);
     job.req.wait_fence = issued;
     assert(submitJob() == kIOReturnTimeout && issued == ticket.fence);
@@ -356,15 +405,71 @@ int main() {
     scoped.req.buffers[0] = {next, GVM_END - 4, 4};
     assert(!call(0, &scoped, sizeof(scoped), &ticket, sizeof(ticket)));
     const uint64_t oldest = ticket.fence;
-    assert(ibs.size() == 1 && lengths[0] == 1);
+    assert(published.size() == 13 && published[5] == 0xfffffffc && published[7] == 1);
     for (unsigned i = 1; i < SUBMIT_CMDS_MAX; ++i) assert(!submitJob());
     assert(submitJob() == kIOReturnBusy && wait(oldest) == kIOReturnTimeout);
     completed = issued;
     assert(!wait(oldest));
     assert(!beginCpu(next, again));
     assert(!submitJob());
-    assert(wait(oldest) == kIOReturnBadArgument);
-    onWait = [] { completed = issued; };
+    assert(!wait(oldest));
+    completed = issued;
+    SweetAdrenoUserClient peer{};
+    assert(peer.initWithTask(2, nullptr, 0));
+    connection = &peer;
+    assert(wait(oldest) == kIOReturnBadArgument && wait(ticket.fence) == kIOReturnBadArgument);
+    uint64_t peerBo = 0;
+    assert(!create(peerBo) && !map(peerBo, GVM_BASE, 1));
+    assert(submitJob() == kIOReturnBadArgument);
+    scoped.req.buffers[0] = {peerBo, GVM_BASE, 4};
+    assert(!call(0, &scoped, sizeof(scoped), &ticket, sizeof(ticket)));
+    const uint64_t gap = ticket.fence;
+    assert(wait(gap) == kIOReturnTimeout && drop(peerBo) == kIOReturnBusy);
+    connection = &client;
+    assert(wait(gap) == kIOReturnBadArgument);
+    for (unsigned i = 0; i < 3 * SUBMIT_CMDS_MAX; ++i) {
+        assert(!submitJob());
+        completed = issued;
+    }
+    assert(!wait(oldest) && !wait(gap - 1) && !wait(gap + 1));
+    assert(wait(gap) == kIOReturnBadArgument);
+    connection = &peer;
+    assert(!wait(gap) && wait(gap + 1) == kIOReturnBadArgument);
+    connection = &client;
+    job.req.wait_fence = oldest;
+    assert(!submitJob());
+    completed = issued;
+    // Another client can advance the CP past the signed half-range while this client is idle.
+    issued += 0x80000000u;
+    completed = issued;
+    assert(!wait(ticket.fence) && !submitJob());
+    completed = issued;
+    // A fault detected during close invalidates that work, but recovery has quiesced the CP.
+    connection = &peer;
+    assert(!call(0, &scoped, sizeof(scoped), &ticket, sizeof(ticket)));
+    const unsigned beforeRecovery = epoch;
+    fault = true;
+    assert(!peer.clientClose() && !fault && epoch == beforeRecovery + 1 && !a630_dev.lost);
+    assert(pages.size() == 2 && live == 1);
+    peer.free();
+    connection = &client;
+    assert(wait(oldest) == kIOReturnIOError && submitJob() == kIOReturnIOError);
+    job.req.wait_fence = 0;
+    issued = completed = UINT32_MAX - 1;
+    assert(!submitJob() && ticket.fence == UINT32_MAX);
+    const uint64_t wrapped = (1ull << 32) + 1;
+    assert(!submitJob() && issued == 1 && ticket.fence == wrapped);
+    completed = UINT32_MAX;
+    assert(!wait(UINT32_MAX) && wait(wrapped) == kIOReturnTimeout && drop(next) == kIOReturnBusy);
+    assert(wait(1) == kIOReturnBadArgument && wait(1ull << 32) == kIOReturnBadArgument);
+    completed = issued;
+    job.req.wait_fence = wrapped;
+    assert(!submitJob() && ticket.fence == wrapped + 1);
+    onWait = [&] {
+        assert(submitJob() == kIOReturnNotReady && drop(next) == kIOReturnNotReady);
+        assert(pages.size() == 2 && live == 1);
+        completed = issued;
+    };
     assert(!client.clientClose() && !client.clientClose() && !gClientPids[0].count);
     assert(issued == completed && submitJob() == kIOReturnNotReady);
     view(again.token, kIOReturnNotReady);
@@ -374,5 +479,34 @@ int main() {
     assert(create(second) == kIOReturnNotReady && !live && pages.empty());
     assert(gvm_nfree == 1 && gvm_free[0].start == GVM_BASE && gvm_free[0].size == GVM_END - GVM_BASE);
     client.free();
-    std::puts("PASS A640 NTNL: BOs, queues, timer, CPU leases, split IBs, fence ownership, reset, reuse and drain");
+    // A plain close timeout differs from a completed reset: the CP can still use these pages.
+    SweetAdrenoUserClient slow{};
+    assert(slow.initWithTask(3, nullptr, 0));
+    connection = &slow;
+    assert(!create(next) && !map(next, GVM_BASE, 3) && !beginCpu(next, cpu));
+    auto *pinned = view(cpu.token);
+    scoped.req.buffers[0] = {next, GVM_BASE, 4};
+    assert(!call(0, &scoped, sizeof(scoped), &ticket, sizeof(ticket)));
+    assert(!slow.clientClose() && completed != issued && !a630_dev.lost);
+    slow.free();
+    pinned->release();
+    assert(live == 1 && pages.size() == 2);
+    // Only the harness can now stop the simulated CP and discard the retained fixture.
+    completed = issued;
+    sweet_gpu_lock();
+    sweet_gpu_vm_unmap(GVM_BASE, alloc.req.bytes);
+    sweet_gpu_iova_free(GVM_BASE, alloc.req.bytes);
+    sweet_gpu_unlock();
+    pinned->release();
+    assert(!live && pages.empty());
+    // Failed recovery after a full ring must not publish a ticket or advance WPTR.
+    const auto before = hwWptr;
+    const uint64_t va = GVM_BASE;
+    const uint32_t words = 4;
+    ringFull = true;
+    recover = false;
+    sweet_gpu_lock();
+    assert(!sweet_gpu_submit(&va, &words, 1) && a630_dev.lost && hwWptr == before && issued == completed);
+    sweet_gpu_unlock();
+    std::puts("PASS A640 NTNL: BOs, queues, timer, leases, PM4 ring wrap, ABI exclusion, retired spans, CP rollover, recovery and drain");
 }

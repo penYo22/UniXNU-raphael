@@ -124,11 +124,27 @@ the check after sleeping. A dependency wait also rechecks the target queue
 generation. Do not evict a pending ticket or close a busy queue. Without a
 resource manifest, defer freeing mapped Native BOs until the connection drains.
 
-Limits: the 128-ticket history rejects waits on older retired work, and Sweet
-still shares the GPU address space. The IB checks validate ranges, not the
-commands or their indirect references. The CPU-only test substitutes a ring
-and completion source; it does not run the CP. Keep this candidate separate
-from device builds pending lifetime, isolation and A6xx command validation.
+The CP still writes a nonzero 32-bit sequence. A wrap counter shared by all
+ring producers supplies the high word of the Native ticket; ABI1 and display
+consumers keep the low word. Each connection retains 128 recent jobs plus
+128 ranges of consecutive retired tickets. A foreign submission, reset or
+wrap splits a range. Older disjoint ranges can expire and then fail closed.
+
+On one connection, an ABI1 mapping prevents Native submission, and pending
+Native work blocks new ABI1 mappings. Recheck the recovery epoch after the
+close wait: a successful reset stopped the old CP, while an unresolved timeout
+or lost device still requires retaining mapped pages. There is no deferred
+reclaim for these retained pages. NativeMetal's `resolved_imports` list in
+`backend-xnu-adreno` filters on `bo.is_imported`; it cannot prove that an
+owned BO is unused. Do not use it to relax the conservative free policy.
+
+The host test replays the driver's PM4 ring writer, fence check and fault
+handling with simulated registers, CP memory, completion and recovery. It
+checks the 17 dwords of a two-IB submission across the end of the ring. It
+does not execute the IBs. Sweet still shares GPU addresses between clients;
+range checks cannot validate indirect resource references or A6xx commands.
+Keep this candidate separate from device builds pending isolation and command
+validation.
 
 The pinned NativeAdreno v2 wire header is mirrored at
 `xnu/gpu-abi/native_adreno_abi_v2.h` from UniXNU/Adreno740

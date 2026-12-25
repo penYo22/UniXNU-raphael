@@ -203,8 +203,9 @@ class RaphaelNativeAdrenoA640Adapter:
             raise Invalid("unknown Native queue")
         if request.scoped_import_count:
             raise Unsupported("scoped host imports need ownership tracking")
-        if request.wait_fence > 0xFFFFFFFF:
-            raise Unsupported("Sweet fences are 32-bit sequence numbers")
+        if (not 0 <= request.wait_fence < 1 << 64 or
+                (request.wait_fence and not (request.wait_fence & 0xFFFFFFFF))):
+            raise Invalid("Native tickets have a nonzero 32-bit CP sequence")
 
         commands: List[SweetSubmitCommand] = []
         for item in request.buffers:
@@ -291,6 +292,8 @@ def main() -> None:
     job = NativeSubmit((first, NativeSubmitBuffer(bo, 0x80010080, 8)), queue=queue)
     commands = adapter.submit(job)
     assert commands == [SweetSubmitCommand(1, 0, 16), SweetSubmitCommand(1, 128, 8)]
+    for fence in (-1, 1 << 32, 1 << 64):
+        expect(Invalid, lambda: adapter.submit(NativeSubmit((first,), wait_fence=fence)), "bad CP ticket")
     expect(
         Unsupported,
         lambda: adapter.bo_alloc_v2(PAGE, 12, 1),
