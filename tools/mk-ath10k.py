@@ -5,6 +5,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ CACHE = B / 'cache'
 # kernel, the iOS 18 SWEET kernel is built as a macOS target (XNU_TARGET_OS_OSX), and ld
 # refuses to mix the two ("building for macOS, but linking in object file built for iOS").
 TARGET = os.environ.get('ATH10K_TARGET', 'arm64-apple-ios16.5')
+OPTION_HEADER = re.compile(rb'opt_[a-z0-9_]+\.h')
 
 SOURCES = {
     'linux': ('linux-7.0.14.tar.xz', 'https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.0.14.tar.xz',
@@ -35,6 +37,27 @@ SOURCES = {
 
 def run(args, **kw):
     return subprocess.run([str(x) for x in args], check=True, **kw)
+
+
+def option_headers(root, chunk_size=1024 * 1024):
+    found = set()
+    for directory, _, filenames in os.walk(root):
+        for filename in filenames:
+            path = Path(directory) / filename
+            try:
+                with path.open('rb') as source:
+                    block = source.read(chunk_size)
+                    if b'\0' in block[:8192]:
+                        continue
+                    tail = b''
+                    while block:
+                        data = tail + block
+                        found.update(match.decode('ascii') for match in OPTION_HEADER.findall(data))
+                        tail = data[-256:]
+                        block = source.read(chunk_size)
+            except (OSError, ValueError):
+                continue
+    return found
 
 
 def archive(name):
@@ -122,8 +145,7 @@ def driver_build():
         run(['awk', '-f', s / 'tools/makeobjops.awk', s / p, '-h'], cwd=gen)
     for mode in 'hpq':
         run(['awk', '-f', s / 'tools/vnode_if.awk', s / 'kern/vnode_if.src', f'-{mode}'], cwd=gen)
-    options = subprocess.check_output(['rg', '-o', '--no-filename', r'opt_[a-z0-9_]+\.h', s], text=True).split()
-    for name in set(options + ['lkpi_iic_if.h']):
+    for name in option_headers(s) | {'lkpi_iic_if.h'}:
         (gen / name).touch()
     (gen / 'opt_global.h').write_text('#define SMP 1\n')
     (gen / 'opt_inet.h').write_text('#define INET 1\n#define INET6 1\n')

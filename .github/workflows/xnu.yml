@@ -52,7 +52,6 @@ env:
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SWEET' }}
   # Bump to throw away the host-tools and Wi-Fi object caches.
   CACHE_VERSION: v2
-  HOMEBREW_NO_AUTO_UPDATE: "1"
 
 jobs:
   native-loc:
@@ -100,6 +99,7 @@ jobs:
           python3 tools/raphael/test-bgmtl-env.py
           python3 tools/raphael/test-loc-bridge.py
           python3 tools/raphael/test-loc-transport.py
+          python3 tools/test-mk-ath10k-options.py
 
       - name: Fetch build script
         run: |
@@ -147,7 +147,6 @@ jobs:
           command -v jq
           command -v cmake
           command -v ninja
-          brew install --force-bottle ripgrep
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
