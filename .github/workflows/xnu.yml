@@ -154,12 +154,18 @@ jobs:
           ls "$PDIR"
 
       - name: Deps
-        timeout-minutes: 15
+        timeout-minutes: 10
         run: |
-          brew install jq gum bash cmake ninja ccache
+          command -v jq
+          command -v cmake
+          command -v ninja
+          brew install --force-bottle ccache
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
+          # MACOS_VERSION is always set by this workflow; gum is only used for an interactive version prompt.
+          printf '#!/bin/sh\nexit 1\n' | sudo tee /usr/local/bin/gum >/dev/null
+          sudo chmod +x /usr/local/bin/gum
           sw_vers
           ls -d /Applications/Xcode*.app
           if [ -n "${{ inputs.xcode_version }}" ]; then
