@@ -2,8 +2,9 @@
 
 Status: the Sweet user client handles the NTNL probe, `QUERY`, `GET_DEVICE_INFO`,
 `GetStatus`, `GetTimestamp`, `CreateQueue`, `CloseQueue`, `BoAlloc`, `BoMap`,
-`BoCpuMap`, `BoCpuUnmap` and `BoFree`. Imports, submission, fences and the
-A640 shader/PM4 backend are still missing. No device test is claimed.
+`BoCpuMap`, `BoCpuUnmap` and `BoFree`. The offline 0310 candidate adds
+single-ring `Submit` and `WaitFence`. Imports, manifests and the A640 shader/PM4
+backend are still missing. No device test is claimed.
 The original host-build and research revisions are:
 
 - NativeMetal `349bfcfeed21fd55cd4c430c852b0ff76539a725`
@@ -67,7 +68,7 @@ driver:
 | --- | --- |
 | `BoAlloc` | Allocate a local Native handle backed by a Sweet GEM handle; handles are never cast between ABIs. |
 | `BoMap` | Reserve the exact 4 KiB-aligned range once, with read-only or read/write permissions, non-writeback and outer-shareable. |
-| `Submit` | Model only: validate IB bounds, queue and IOVA. Kernel submission remains unsupported. |
+| `Submit` | 0310 candidate: allow several IB ranges in a single BO, validate every range before submission, reject import entries. |
 | `CreateQueue`, `CloseQueue` | Per-connection logical IDs 65–127; default queue 0 cannot be closed. The A640 has one ring. |
 | `BoCpuMap`, `BoCpuUnmap` | Use a leased 32-bit token, separate from both the GEM slot and the Native handle. |
 | `BoImport` | Reject generic caller-page imports; Sweet ABI1 has only the IOSurface-specific import path. |
@@ -114,12 +115,27 @@ The last lease retires the token. `BoFree` returns busy with live leases.
 The replay test uses the driver's actual parameter switch and descriptor
 lookup with simulated register reads and reference-counted descriptors.
 
+Patch `0310` is an offline candidate based on `a16a71d`. Method 5 takes either
+fixed-size wire record and at most 128 IBs; no scoped imports. The backend's
+PM4 ring can reuse a handle with 64-byte-aligned offsets. Validate the byte
+range in the logical mapping, not in the rounded CPU allocation. Method 6
+checks exact per-connection CP tickets against the recovery epoch and repeats
+the check after sleeping. A dependency wait also rechecks the target queue
+generation. Do not evict a pending ticket or close a busy queue. Without a
+resource manifest, defer freeing mapped Native BOs until the connection drains.
+
+Limits: the 128-ticket history rejects waits on older retired work, and Sweet
+still shares the GPU address space. The IB checks validate ranges, not the
+commands or their indirect references. The CPU-only test substitutes a ring
+and completion source; it does not run the CP. Keep this candidate separate
+from device builds pending lifetime, isolation and A6xx command validation.
+
 The pinned NativeAdreno v2 wire header is mirrored at
 `xnu/gpu-abi/native_adreno_abi_v2.h` from UniXNU/Adreno740
 `0bd6c5e4528833401bd635224862c3f111587866` (MIT). Its fixed sizes, selector
 numbers and A640 `DeviceInfo` representation are compile-checked by
 `tools/raphael/test-native-adreno-abi-v2-layout.cpp`. The XNU workflow applies
-patches 0306–0309 with the kernel source, but the standalone NativeMetal host workflow
+the selected patch series with the kernel source, but the standalone NativeMetal host workflow
 does not compile XNU. Passing these host checks does not establish that the
 NativeMetal backend can render on A640.
 

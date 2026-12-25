@@ -1,0 +1,228 @@
+raphael: offline A640 NativeAdreno single-ring submit and wait candidate
+
+Track a bounded history of CP fences per connection. Reject stale or foreign
+tickets, revalidate after dependency waits and keep mapped resources live
+while work is in flight. No imports or manifest handling.
+
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -80,4 +80,6 @@ enum {
+ 	SweetNativeV2BoMap = 3,
+ 	SweetNativeV2BoFree = 4,
++	SweetNativeV2Submit = 5,
++	SweetNativeV2WaitFence = 6,
+ 	SweetNativeV2GetTimestamp = 7,
+ 	SweetNativeV2GetStatus = 8,
+@@ -87,4 +89,18 @@ enum {
+ 	SweetNativeV2BoCpuUnmap = 14,
+ };
++struct sweet_native_v2_wait {
++	uint64_t fence, timeout_ns;
++};
++struct sweet_native_v2_submit {
++	uint32_t count, reserved;
++	uint64_t queue;
++	sweet_native_v2_wait dependency;
++};
++struct sweet_native_v2_ib {
++	uint64_t handle, iova, bytes;
++};
++static_assert(sizeof(sweet_native_v2_wait) == 16, "NativeAdreno v2 WaitFence");
++static_assert(sizeof(sweet_native_v2_submit) == 32, "NativeAdreno v2 Submit header");
++static_assert(sizeof(sweet_native_v2_ib) == 24, "NativeAdreno v2 SubmitBuffer");
+ struct sweet_native_v2_cpu_unmap {
+ 	uint64_t handle;
+@@ -168,4 +184,9 @@ class SweetAdrenoUserClient : public IOUserClient {
+ 	uint64_t          fQueues;      /* bit n = submitqueue id n open (id 0 = default, always) */
+ 	uint64_t          fNativeQueues; /* logical queues on the same ring, IDs above the ABI1 range */
++	/* Bounded CP ticket history. Never infer ownership from a global fence high-water mark. */
++	struct { uint32_t seq, epoch, queue; } fNativeJobs[SUBMIT_CMDS_MAX];
++	uint32_t          fNativeNext;
++	uint32_t          fQueueChanges[QUEUE_IDS];
++	bool              fNativeDrainFailed;
+ 	uint32_t          fLastFence;   /* last submission of this client */
+ 	bool              fClosed;
+@@ -193,4 +214,7 @@ class SweetAdrenoUserClient : public IOUserClient {
+ 	IOReturn nativeV2Queue(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args);
+ 	IOReturn nativeV2Cpu(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args);
++	bool nativeBusy(uint32_t queue);
++	IOReturn nativeWait(const sweet_native_v2_wait &req);
++	IOReturn nativeSubmit(const void *input, size_t in, IOExternalMethodArguments *args);
+ 
+ public:
+@@ -345,4 +369,10 @@ SweetAdrenoUserClient::clientClose(void)
+ 		fClosed = true;
+ 		fNativeQueues = 0;
++		/* Method 5 names IBs only. Drain once for all potentially referenced resources. */
++		if (nativeBusy(UINT32_MAX)) {
++			const uint32_t last = (fNativeNext + SUBMIT_CMDS_MAX - 1) % SUBMIT_CMDS_MAX;
++			fNativeDrainFailed = !sweet_gpu_ready() ||
++			    !waitFence(fNativeJobs[last].seq, (uint64_t)CLOSE_PATIENCE_MS * NSEC_PER_MSEC);
++		}
+ 		IOLockLock(gClientsLock);
+ 		for (unsigned i = 0; i < 32; i++) {
+@@ -505,5 +535,5 @@ SweetAdrenoUserClient::releaseGem(struct sweet_gem *g)
+ 		done = waitFence(g->lastFence, (uint64_t)CLOSE_PATIENCE_MS * NSEC_PER_MSEC);
+ 	}
+-	if (g->iova != IOVA_UNSET && !sweet_gpu_ready()) {
++	if (g->iova != IOVA_UNSET && (!sweet_gpu_ready() || (g->nativeHandle && fNativeDrainFailed))) {
+ 		done = false;
+ 	}
+@@ -1354,6 +1384,13 @@ SweetAdrenoUserClient::nativeV2Queue(uint32_t method, const void *input, size_t
+ 		} else {
+ 			const uint64_t bit = 1ull << (id - QUEUE_IDS);
+-			ret = (fNativeQueues & bit) ? kIOReturnSuccess : kIOReturnBadArgument;
+-			fNativeQueues &= ~bit;
++			if (!(fNativeQueues & bit)) {
++				ret = kIOReturnBadArgument;
++			} else if (nativeBusy((uint32_t)id)) {
++				ret = kIOReturnBusy;
++			} else {
++				ret = kIOReturnSuccess;
++				fNativeQueues &= ~bit;
++				++fQueueChanges[id - QUEUE_IDS];
++			}
+ 		}
+ 	}
+@@ -1362,4 +1399,113 @@ SweetAdrenoUserClient::nativeV2Queue(uint32_t method, const void *input, size_t
+ }
+ 
++IOReturn
++SweetAdrenoUserClient::nativeWait(const sweet_native_v2_wait &req)
++{
++	if (!req.fence || req.fence > UINT32_MAX) {
++		return kIOReturnBadArgument;
++	}
++	if (fClosed || !sweet_gpu_ready()) {
++		return kIOReturnNotReady;
++	}
++	for (unsigned i = 0; i < SUBMIT_CMDS_MAX; ++i) {
++		const auto &job = fNativeJobs[(fNativeNext + SUBMIT_CMDS_MAX - 1 - i) % SUBMIT_CMDS_MAX];
++		if (job.seq != req.fence) {
++			continue;
++		}
++		/* waitFence drops the lock. Never use a job or GEM pointer across it. */
++		const uint32_t epoch = job.epoch;
++		if (epoch != sweet_gpu_epoch()) {
++			return kIOReturnIOError;
++		}
++		const uint64_t cap = (uint64_t)WAIT_PATIENCE_MS * NSEC_PER_MSEC;
++		const bool done = waitFence((uint32_t)req.fence, req.timeout_ns < cap ? req.timeout_ns : cap);
++		if (fClosed || !sweet_gpu_ready() || epoch != sweet_gpu_epoch()) {
++			return kIOReturnIOError;
++		}
++		return done ? kIOReturnSuccess : kIOReturnTimeout;
++	}
++	return kIOReturnBadArgument;
++}
++
++/* GPU lock held. A single ring retires in order: only the newest matching job matters. */
++bool
++SweetAdrenoUserClient::nativeBusy(uint32_t queue)
++{
++	for (unsigned i = 0; i < SUBMIT_CMDS_MAX; ++i) {
++		const auto &job = fNativeJobs[(fNativeNext + SUBMIT_CMDS_MAX - 1 - i) % SUBMIT_CMDS_MAX];
++		if (!job.seq) {
++			break;
++		}
++		if (queue == UINT32_MAX || job.queue == queue) {
++			return !sweet_gpu_ready() || (job.epoch == sweet_gpu_epoch() && !sweet_gpu_fence_done(job.seq));
++		}
++	}
++	return false;
++}
++
++IOReturn
++SweetAdrenoUserClient::nativeSubmit(const void *input, size_t in, IOExternalMethodArguments *args)
++{
++	sweet_native_v2_submit req = {};
++	if ((in != sizeof(req) + 128 * sizeof(sweet_native_v2_ib) &&
++	    in != sizeof(req) + 160 * sizeof(sweet_native_v2_ib)) ||
++	    args->structureOutput == NULL || args->structureOutputSize != sizeof(uint64_t)) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(&req, input, sizeof(req));
++	if (!req.count || req.count > SUBMIT_CMDS_MAX ||
++	    (req.queue && (req.queue <= QUEUE_IDS || req.queue >= 2 * QUEUE_IDS))) {
++		return kIOReturnBadArgument;
++	}
++	/* A scoped record with no trailing imports carries the same IBs as method 5. */
++	if (req.reserved && req.reserved != 0x80000000u) {
++		return kIOReturnUnsupported;
++	}
++	if (fClosed || !sweet_gpu_ready()) {
++		return kIOReturnNotReady;
++	}
++	const uint32_t index = req.queue ? (uint32_t)req.queue - QUEUE_IDS : 0;
++	if (index && !(fNativeQueues & (1ull << index))) {
++		return kIOReturnBadArgument;
++	}
++	if (req.dependency.fence) {
++		const uint32_t generation = fQueueChanges[index];
++		IOReturn ret = nativeWait(req.dependency);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		if (generation != fQueueChanges[index]) {
++			return kIOReturnBadArgument;
++		}
++	}
++	const uint32_t epoch = sweet_gpu_epoch();
++	const auto &old = fNativeJobs[fNativeNext];
++	if (old.seq && old.epoch == epoch && !sweet_gpu_fence_done(old.seq)) {
++		return kIOReturnBusy;
++	}
++	uint64_t ib[SUBMIT_CMDS_MAX];
++	uint32_t words[SUBMIT_CMDS_MAX];
++	const uint8_t *wire = (const uint8_t *)input + sizeof(req);
++	for (uint32_t i = 0; i < req.count; ++i) {
++		sweet_native_v2_ib b;
++		memcpy(&b, wire + i * sizeof(b), sizeof(b));
++		struct sweet_gem *g = nativeGem(b.handle);
++		if (!g || !g->iova || !b.bytes || (b.bytes & 3) || (b.iova & 3) ||
++		    b.bytes > 0xfffffull * 4 || b.iova < g->iova || b.bytes > g->size ||
++		    b.iova - g->iova > g->size - b.bytes) {
++			return kIOReturnBadArgument;
++		}
++		ib[i] = b.iova;
++		words[i] = (uint32_t)(b.bytes / 4);
++	}
++	const uint64_t seq = sweet_gpu_submit(ib, words, req.count);
++	if (!seq) {
++		return sweet_gpu_ready() && epoch == sweet_gpu_epoch() ? kIOReturnNoResources : kIOReturnIOError;
++	}
++	fNativeJobs[fNativeNext] = {(uint32_t)seq, epoch, (uint32_t)req.queue};
++	fNativeNext = (fNativeNext + 1) % SUBMIT_CMDS_MAX;
++	return adreno_out(args, &seq, sizeof(seq));
++}
++
+ IOReturn
+ SweetAdrenoUserClient::nativeV2Cpu(uint32_t method, const void *input, size_t in, IOExternalMethodArguments *args)
+@@ -1469,5 +1615,5 @@ SweetAdrenoUserClient::nativeV2Bo(uint32_t method, const void *input, size_t in,
+ 		struct sweet_gem *g = nativeGem(request.handle);
+ 		if (g != NULL) {
+-			if (method == SweetNativeV2BoFree && g->cpuLeases) {
++			if (method == SweetNativeV2BoFree && (g->cpuLeases || (g->iova && nativeBusy(UINT32_MAX)))) {
+ 				ret = kIOReturnBusy;
+ 			} else if (method == SweetNativeV2BoFree) {
+@@ -1544,4 +1690,19 @@ SweetAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 			uint32_t method = 0;
+ 			memcpy(&method, (const uint8_t *)args->structureInput + sizeof(magic), sizeof(method));
++			if (method == SweetNativeV2Submit || method == SweetNativeV2WaitFence) {
++				const uint8_t *body = (const uint8_t *)args->structureInput + header;
++				sweet_gpu_lock();
++				if (method == SweetNativeV2Submit) {
++					ret = nativeSubmit(body, in - header, args);
++				} else if (in == header + sizeof(sweet_native_v2_wait) && !args->structureOutputSize) {
++					sweet_native_v2_wait req;
++					memcpy(&req, body, sizeof(req));
++					ret = nativeWait(req);
++				} else {
++					ret = kIOReturnBadArgument;
++				}
++				sweet_gpu_unlock();
++				return ret;
++			}
+ 			if (method == SweetNativeV2BoCpuMap || method == SweetNativeV2BoCpuUnmap) {
+ 				return nativeV2Cpu(method, (const uint8_t *)args->structureInput + header, in - header, args);

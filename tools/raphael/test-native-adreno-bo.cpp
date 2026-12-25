@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <vector>
 #include "NativeAdrenoHandleIndex.h"
@@ -19,7 +20,8 @@ using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 using vm_size_t = size_t;
 enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnNoResources, kIOReturnNoMemory,
-       kIOReturnNotReady, kIOReturnNoSpace, kIOReturnBusy, kIOReturnNotPermitted, kIOReturnUnsupported };
+       kIOReturnNotReady, kIOReturnNoSpace, kIOReturnBusy, kIOReturnNotPermitted, kIOReturnUnsupported,
+       kIOReturnTimeout, kIOReturnIOError };
 enum { kernel_task, kIODirectionInOut, kIOMemoryKernelUserShared, kIOMapWriteCombineCache, kIOMemoryMapperNone };
 constexpr uint64_t PAGE_SIZE = 16384, NSEC_PER_MSEC = 1000000, gScratchPA = 0;
 static uint64_t round_page_64(uint64_t n) { return (n + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1); }
@@ -87,8 +89,34 @@ static uint32_t gpu_rd(unsigned base, unsigned reg) {
     const uint64_t ticks = timer++;
     return reg == GMU_AO_COUNTER_H ? uint32_t(ticks >> 32) : uint32_t(ticks);
 }
-static bool sweet_gpu_fence_done(uint32_t) { std::abort(); }
-static unsigned sweet_gpu_fence_last() { return 0; }
+static unsigned issued = 100, completed = 100, epoch;
+static bool ringFull;
+static uint64_t now;
+static std::function<void()> onWait;
+static std::vector<uint64_t> ibs;
+static std::vector<uint32_t> lengths;
+constexpr uint64_t NSEC_PER_SEC = 1000000000, NSEC_PER_USEC = 1000;
+static uint64_t mach_absolute_time() { return now; }
+static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *out) { *out = n; }
+static void delay_for_interval(unsigned n, uint64_t unit) {
+    assert(!gpuLock.held);
+    now += n * unit;
+    if (onWait) { auto fn = std::move(onWait); onWait = {}; fn(); }
+}
+static void IOSleep(unsigned ms) { delay_for_interval(ms, NSEC_PER_MSEC); }
+static void sweet_gpu_mark_lost() { std::abort(); }
+static void sweet_gpu_report(const char *) { std::abort(); }
+static bool sweet_gpu_check_fault() { return false; }
+static uint32_t sweet_gpu_epoch() { assert(gpuLock.held); return epoch; }
+static bool sweet_gpu_fence_done(uint32_t fence) { assert(gpuLock.held); return int32_t(completed - fence) >= 0; }
+static unsigned sweet_gpu_fence_last() { return issued; }
+static uint32_t sweet_gpu_submit(const uint64_t *va, const uint32_t *dw, unsigned count) {
+    assert(gpuLock.held && count && count <= 128);
+    if (ringFull) return 0;
+    ibs.assign(va, va + count);
+    lengths.assign(dw, dw + count);
+    return ++issued;
+}
 static void sweet_gpu_debug(uint32_t *) { std::abort(); }
 static void sweet_gpu_cache_sync(void *, size_t) {}
 static void sweet_gpu_vm_flush() { assert(gpuLock.held); }
@@ -110,7 +138,6 @@ static void sweet_gpu_vm_unmap(uint64_t va, uint64_t n) {
 #include "sweet-bo.inc"
 #undef printf
 
-bool SweetAdrenoUserClient::waitFence(uint32_t, uint64_t) { std::abort(); }
 IOReturn SweetAdrenoUserClient::cpuPrep(sweet_msm_gem_cpu_prep *) { std::abort(); }
 IOReturn SweetAdrenoUserClient::submit(sweet_msm_gem_submit *) { std::abort(); }
 IOReturn SweetAdrenoUserClient::waitFenceCall(sweet_msm_wait_fence *) { std::abort(); }
@@ -270,7 +297,76 @@ int main() {
     view(legacy.handle)->release();
     close.handle = legacy.handle;
     assert(!call(SWEET_GPU_SEL_GEM_CLOSE, &close, sizeof(close), nullptr, 0));
+    assert(!endCpu(next, again.token));
+    struct { Header h; NativeAdrenoAbiSubmit req; } job{{magic, NativeAdrenoMethodSubmit}, {}};
+    NativeAdrenoAbiSubmitReply ticket{};
+    auto submitJob = [&]() { return call(0, &job, sizeof(job), &ticket, sizeof(ticket)); };
+    auto wait = [&](uint64_t seq, uint64_t ns = 0) {
+        struct { Header h; NativeAdrenoAbiWaitFence req; } msg{{magic, NativeAdrenoMethodWaitFence}, {seq, ns}};
+        return call(0, &msg, sizeof(msg), nullptr, 0);
+    };
+    assert(wait(0) == kIOReturnBadArgument && wait(issued) == kIOReturnBadArgument);
+    assert(submitJob() == kIOReturnBadArgument);
+    job.req.buffer_count = 2;
+    job.req.queue = firstQueue;
+    job.req.buffers[0] = {next, GVM_END - 8192, 16};
+    job.req.buffers[1] = {next, GVM_END - 4, 8};
+    assert(submitJob() == kIOReturnBadArgument && ibs.empty());
+    job.req.buffers[1] = {next, UINT64_MAX - 3, 8};
+    assert(submitJob() == kIOReturnBadArgument && ibs.empty());
+    job.req.buffers[1] = {first, GVM_END - 8064, 8};
+    assert(submitJob() == kIOReturnBadArgument && ibs.empty());
+    job.req.buffers[1].handle = next;
+    job.req.reserved = NativeAdrenoSubmitScopedImports | 1;
+    assert(submitJob() == kIOReturnUnsupported && ibs.empty());
+    job.req.reserved = 0;
+    ringFull = true;
+    assert(submitJob() == kIOReturnNoResources && !ticket.fence && ibs.empty());
+    ringFull = false;
+    assert(!submitJob() && ticket.fence == issued);
+    assert(ibs.size() == 2 && ibs[0] == GVM_END - 8192 && ibs[1] == GVM_END - 8064);
+    assert(lengths[0] == 4 && lengths[1] == 2);
+    assert(wait(issued) == kIOReturnTimeout && wait(issued + (1ull << 32)) == kIOReturnBadArgument);
+    assert(closeQueue(firstQueue) == kIOReturnBusy && drop(next) == kIOReturnBusy);
+    job.req.wait_fence = issued;
+    assert(submitJob() == kIOReturnTimeout && issued == ticket.fence);
+    onWait = [] { completed = issued; ++epoch; };
+    assert(wait(issued, 1000000) == kIOReturnIOError && wait(issued) == kIOReturnIOError);
+    assert(!closeQueue(firstQueue));
+    job.req.wait_fence = 0;
+    assert(submitJob() == kIOReturnBadArgument);
+    job.req.queue = 0;
+    assert(!submitJob());
+    assert(!openQueue() && q.queue == firstQueue);
+    job.req.queue = firstQueue;
+    job.req.wait_fence = issued;
+    job.req.wait_timeout_ns = 1000000;
+    onWait = [&] {
+        assert(!closeQueue(firstQueue) && !openQueue() && q.queue == firstQueue);
+        completed = issued;
+    };
+    assert(submitJob() == kIOReturnBadArgument && issued == completed);
+    assert(!submitJob());
+    onWait = [] { completed = issued; };
+    assert(!wait(issued, 1000000) && !closeQueue(firstQueue));
+    job.req.queue = job.req.wait_fence = 0;
+    struct { Header h; NativeAdrenoAbiSubmitScoped req; } scoped{{magic, NativeAdrenoMethodSubmit}, {}};
+    scoped.req.buffer_count = 1;
+    scoped.req.reserved = NativeAdrenoSubmitScopedImports;
+    scoped.req.buffers[0] = {next, GVM_END - 4, 4};
+    assert(!call(0, &scoped, sizeof(scoped), &ticket, sizeof(ticket)));
+    const uint64_t oldest = ticket.fence;
+    assert(ibs.size() == 1 && lengths[0] == 1);
+    for (unsigned i = 1; i < SUBMIT_CMDS_MAX; ++i) assert(!submitJob());
+    assert(submitJob() == kIOReturnBusy && wait(oldest) == kIOReturnTimeout);
+    completed = issued;
+    assert(!wait(oldest));
+    assert(!beginCpu(next, again));
+    assert(!submitJob());
+    assert(wait(oldest) == kIOReturnBadArgument);
+    onWait = [] { completed = issued; };
     assert(!client.clientClose() && !client.clientClose() && !gClientPids[0].count);
+    assert(issued == completed && submitJob() == kIOReturnNotReady);
     view(again.token, kIOReturnNotReady);
     assert(endCpu(next, again.token) == kIOReturnNotReady);
     assert(openQueue() == kIOReturnNotReady && closeQueue(firstQueue) == kIOReturnNotReady);
@@ -278,5 +374,5 @@ int main() {
     assert(create(second) == kIOReturnNotReady && !live && pages.empty());
     assert(gvm_nfree == 1 && gvm_free[0].start == GVM_BASE && gvm_free[0].size == GVM_END - GVM_BASE);
     client.free();
-    std::puts("PASS A640 NTNL: queues, status, timer rollover, CPU leases, PTE rollback, slot reuse, ABI1 and close");
+    std::puts("PASS A640 NTNL: BOs, queues, timer, CPU leases, split IBs, fence ownership, reset, reuse and drain");
 }

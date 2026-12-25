@@ -207,20 +207,20 @@ class RaphaelNativeAdrenoA640Adapter:
             raise Unsupported("Sweet fences are 32-bit sequence numbers")
 
         commands: List[SweetSubmitCommand] = []
-        seen = set()
         for item in request.buffers:
             bo = self._bo(item.handle)
             if not bo.mapped:
                 raise Invalid("Submit requires every BO to be mapped")
-            if item.iova != bo.iova:
-                raise Invalid("Submit IOVA does not match the mapped BO")
-            if item.bytes <= 0 or item.bytes % 4 or item.bytes > bo.bytes:
+            offset = item.iova - bo.iova
+            if offset < 0 or offset > bo.bytes or offset % 4:
+                raise Invalid("Submit IOVA is outside the BO or unaligned")
+            if (item.bytes <= 0 or item.bytes % 4 or item.bytes > 0xFFFFF * 4
+                    or item.bytes > bo.bytes - offset):
                 raise Invalid("Submit command length is outside the BO")
-            if item.handle in seen:
-                raise Invalid("duplicate BO handles are not accepted")
-            seen.add(item.handle)
-            bo.submitted = True
-            commands.append(SweetSubmitCommand(bo.sweet_handle, 0, item.bytes))
+            commands.append(SweetSubmitCommand(bo.sweet_handle, offset, item.bytes))
+        # A PM4 ring may carry many IB slices in one BO. Publish only after validation.
+        for item in request.buffers:
+            self.bos[item.handle].submitted = True
         return commands
 
     def bo_import(self, address: int, bytes_: int) -> None:
@@ -283,9 +283,14 @@ def main() -> None:
     expect(Invalid, lambda: adapter.bo_map(NativeMap(bo, 0x80020000, 3, 0, 2)), "no remap")
     queue = adapter.create_queue()
     assert queue >= 64
-    job = NativeSubmit((NativeSubmitBuffer(record.native_handle, 0x80010000, 16),), queue=queue)
+    first = NativeSubmitBuffer(bo, 0x80010000, 16)
+    for start, size in [(0x8000FFFC, 4), (0x80010001, 4), (0x80013FFC, 8), (0x80014000, 4)]:
+        bad = NativeSubmitBuffer(bo, start, size)
+        expect(Invalid, lambda: adapter.submit(NativeSubmit((first, bad))), "bad second IB")
+        assert not record.submitted
+    job = NativeSubmit((first, NativeSubmitBuffer(bo, 0x80010080, 8)), queue=queue)
     commands = adapter.submit(job)
-    assert commands == [SweetSubmitCommand(1, 0, 16)]
+    assert commands == [SweetSubmitCommand(1, 0, 16), SweetSubmitCommand(1, 128, 8)]
     expect(
         Unsupported,
         lambda: adapter.bo_alloc_v2(PAGE, 12, 1),
@@ -325,7 +330,7 @@ def main() -> None:
     expect(
         Invalid,
         lambda: adapter.submit(
-            NativeSubmit((NativeSubmitBuffer(record.native_handle, 0x80011000, 16),))
+            NativeSubmit((NativeSubmitBuffer(record.native_handle, 0xFFFFFFFFFFFFFFFC, 16),))
         ),
         "caller-supplied IOVA must be checked",
     )

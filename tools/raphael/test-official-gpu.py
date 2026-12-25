@@ -462,6 +462,8 @@ def native_bo_test(tmp, cpp, gpu, compiler, flags, repo):
                'void\nSweetAdrenoUserClient::releaseGem(', 'IOReturn\nSweetAdrenoUserClient::mapGem(',
                'IOReturn\nSweetAdrenoUserClient::gemNew(', 'IOReturn\nSweetAdrenoUserClient::gemInfo(',
                'static IOReturn\nadreno_out(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Queue(',
+               'bool\nSweetAdrenoUserClient::waitFence(', 'bool\nSweetAdrenoUserClient::nativeBusy(',
+               'IOReturn\nSweetAdrenoUserClient::nativeWait(', 'IOReturn\nSweetAdrenoUserClient::nativeSubmit(',
                'IOReturn\nSweetAdrenoUserClient::nativeV2Cpu(', 'IOReturn\nSweetAdrenoUserClient::nativeV2Bo(',
                'IOReturn\nSweetAdrenoUserClient::externalMethod('):
         code.append(method(cpp, fn).replace('__asm__ volatile ("dsb sy" ::: "memory");', ''))
