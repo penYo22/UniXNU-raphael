@@ -44,8 +44,14 @@ done
 xcrun --sdk iphoneos clang++ "${arch[@]}" -dynamiclib -Wl,-dead_strip -Wl,-undefined,error \
     -install_name "@rpath/$lib" "${exports[@]}" "$tmp/encoder.o" "$tmp/session.a" \
     "$src/IOKit.tbd" -framework CoreFoundation -o "$out/$lib"
-xcrun --sdk iphoneos clang "${arch[@]}" -std=c11 -Wall -Wextra -Werror "$src/check.c" \
-    "$out/$lib" -Wl,-rpath,@executable_path -o "$out/$cli"
+# A root diagnostic launched outside an app bundle cannot rely on dyld
+# expanding @rpath/@executable_path on Raphael. Link the same backend objects
+# into this standalone executable. Continue shipping the library for clients.
+xcrun --sdk iphoneos clang "${arch[@]}" -std=c11 -Wall -Wextra -Werror \
+    -c "$src/check.c" -o "$tmp/check.o"
+xcrun --sdk iphoneos clang++ "${arch[@]}" -Wl,-dead_strip -Wl,-undefined,error \
+    "$tmp/check.o" "$tmp/encoder.o" "$tmp/session.a" "$src/IOKit.tbd" \
+    -framework CoreFoundation -o "$out/$cli"
 cp "$src/a640.h" "$out/"
 for file in "$lib" "$cli"; do
     codesign --force --sign - --timestamp=none "$out/$file"
@@ -56,18 +62,23 @@ for file in "$lib" "$cli"; do
     grep -Eq 'platform +IOS$' "$out/$file.target"
     grep -Eq 'minos +18\.0(\.0)?$' "$out/$file.target"
 done
-grep -F '@rpath/libRaphaelA640.dylib' "$out/$cli.deps"
+if grep -Eq '^[[:space:]]+@|libRaphaelA640\.dylib' "$out/$cli.deps"; then
+    echo 'The standalone diagnostic must depend on system libraries only' >&2
+    exit 1
+fi
+grep -F '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit ' "$out/$cli.deps"
 grep -F '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit ' "$out/$lib.deps"
 xcrun nm -gjU "$out/$lib" | sort > "$out/exports.txt"
 xcrun nm -uj "$out/$cli" | sort > "$out/$cli.imports"
 xcrun nm -uj "$out/$lib" | sort > "$out/imports.txt"
 for sym in open copy clear clear_pass finish close; do
     grep -Fx "_a640_$sym" "$out/exports.txt"
-    grep -Fx "_a640_$sym" "$out/$cli.imports"
+    if grep -Fxq "_a640_$sym" "$out/$cli.imports"; then exit 1; fi
 done
 for sym in IOServiceMatching IOServiceGetMatchingService IOObjectRelease IOServiceOpen IOServiceClose \
            IOConnectCallStructMethod IOConnectMapMemory64 IOConnectUnmapMemory64 mach_task_self_; do
     grep -Fx "_$sym" "$out/imports.txt"
+    grep -Fx "_$sym" "$out/$cli.imports"
 done
 {
     git -C "$repo" rev-parse HEAD

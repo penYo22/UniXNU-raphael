@@ -299,6 +299,8 @@ struct AppleCLCD {
     unsigned fScaleXNum = 1, fScaleXDen = 1, fScaleYNum = 1, fScaleYDen = 1;
     int fPadX = 0, fPadY = 0;
     uint32_t fScanoutPin[2]{}, fSwapScanID = 0, fZcCount = 0, fScanoutFrames = 0;
+    uint32_t fSwapPrevScan = 0;
+    uint64_t fScanoutQueuedAt = 0, fLatchSeenAbs = 0;
     SweetSurface *fZcHeld[4]{};
     std::function<void()> duringMapping;
     bool zcDecline(unsigned, const char *, unsigned) { return false; }
@@ -900,10 +902,12 @@ int main() {
     src.pixels[0] = 0x5a;
     AppleCLCD fb{};
     // A newer draw arrived after swap's original fence, but has not reached DRAM yet.
+    fb.fSwapScanID = 4; fb.fCurSwapID = 5; fb.fLatchSeenAbs = 17;
     fb.duringMapping = [] { ++issued; };
     const uint64_t entered = now;
     assert(!fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16));
     assert(!shows && !fb.fZcCount && !src.holds && now == entered && !fb.fScanoutPin[0]);
+    assert(!fb.fScanoutQueuedAt && fb.fSwapScanID == 4 && fb.fLatchSeenAbs == 17);
     fb.duringMapping = {};
     completed = issued;
     src.wrapDelta = 16;
@@ -922,6 +926,7 @@ int main() {
     ++src.gpuBlits;
     assert(fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16));
     assert(shows == 1 && fb.fZcCount == 1 && src.holds == 1 && fb.fShotId == 98);
+    assert(fb.fScanoutQueuedAt == now && !fb.fLatchSeenAbs && fb.fSwapPrevScan == 4 && fb.fSwapScanID == 5);
     sweet_hold(fb.fZcHeld[--fb.fZcCount], false);
     std::puts("PASS A640 direct scan: late draw during map or sync, reset, short mapping, balanced holds and successful scan");
     for (unsigned i = 0; i < 3; ++i) fb.fScanPA[i] = pool + 0x20000 + i * 8192;

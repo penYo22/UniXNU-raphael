@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 import io
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import tempfile
@@ -27,6 +28,7 @@ static uint64_t mach_absolute_time() { return clock_now; }
 struct IOTimerEventSource {
     uint64_t deadline = 0;
     void wakeAtTime(uint64_t t) { deadline = t; }
+    void setTimeoutUS(uint32_t us) { deadline = clock_now + us * NSEC_PER_USEC; }
 };
 static void check(bool ok, const char *message) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", message); std::exit(1); }
@@ -73,7 +75,8 @@ class AppleCLCD {
 public:
     uint32_t fCurSwapID = 0, fFront = 0, fDrawIdx = 0, fBarsMask = 0;
     uint32_t fHwStride = 8, fLogicalH = 2, fRowBytes = 8, fHeight = 2, fWidth = 2;
-    uint32_t fLastFlush = 0, fSwapScanID = 0;
+    uint32_t fLastFlush = 0, fSwapScanID = 0, fSwapPrevScan = 0;
+    uint64_t fScanoutQueuedAt = 0;
     int fScale = 2, fOffX = 0, fOffY = 0;
     bool fZc = true, fEmptyBlackArmed = true, fFlip = false, fHw = false;
     bool fScanout = true, fScanoutOn = true, fZcFront = true, fHudReady = false;
@@ -122,9 +125,14 @@ static void fallback_tests() {
 #endif
     {
         AppleCLCD fb; panel_calls = 0; panel_error = 0;
+        fb.fSwapScanID = 22; clock_now = 500;
         fb.present(rec);
         check(panel_calls == 1 && !fb.fZcFront && fb.fSwapScanID == 23,
               "single unblended scaled fallback must switch to the copied buffer");
+#ifdef CHECK_SCAN_PENDING
+        check(fb.fSwapPrevScan == 22 && fb.fScanoutQueuedAt == 500 && !fb.fLatchSeenAbs,
+              "panel fallback starts a fresh latch interval and retains its predecessor");
+#endif
     }
     {
         AppleCLCD fb; panel_calls = 0; panel_error = 16;
@@ -181,10 +189,47 @@ int main() {
 
 VSYNC_FIXTURE = r'''
 constexpr unsigned SWEET_FB_SWAP_REC_SIZE = 0x46c;
+#ifdef CHECK_SCAN_PENDING
+// CTL_DEFINES
+constexpr uint32_t SWEET_FB_VSYNC_US = 16667;
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static void IOLockLock(int) {}
+static unsigned released;
+static void sweet_hold_release(SweetSurface **held) {
+    for (unsigned i = 0; i < 4; ++i) if (held[i]) ++released;
+}
+#endif
 struct Queue {
     unsigned fFlushTicks = 2, fence = 0, releases = 0, displayed = 0, calls = 0;
     uint32_t fPendEpoch = 8, fCurEpoch = 0;
     bool fDirty = true;
+#ifdef CHECK_SCAN_PENDING
+    uint32_t fLastFlush = 0x20001, fVsyncUS = 16667;
+    uint32_t regs[(SWEET_MDP_CTL0 + SWEET_MDP_CTL_FLUSH) / 4 + 1] = {};
+    uint32_t &flush = regs[(SWEET_MDP_CTL0 + SWEET_MDP_CTL_FLUSH) / 4];
+    uintptr_t fMdp = reinterpret_cast<uintptr_t>(regs);
+    uint64_t fScanoutQueuedAt = 0;
+    bool fEarly = true, fScanoutOn = true, fWatching = false;
+    bool scanoutBusy();
+    bool fPowerOff = false, fScanBlitSource = false, fScanBlitExpired = false;
+    bool fLatePresent = false, fShowValid = false, fEmptyBlackArmed = true;
+    uint64_t fPendAbs = 0;
+    uint32_t fShowEpoch = 0;
+    uint8_t fEarlyRec[SWEET_FB_SWAP_REC_SIZE] = {}, fShowRec[SWEET_FB_SWAP_REC_SIZE] = {};
+    SweetSurface *fShowHold[4] = {};
+    struct { unsigned coalesced = 0; } fSt;
+    IOTimerEventSource timer, *fSwapTimer = &timer;
+    void zcPoll() {}
+    void scanBlitPoll() {}
+    void latchWatch() {
+        fWatching = (flush & fLastFlush) != 0;
+        if (fWatching) fSwapTimer->setTimeoutUS(150);
+    }
+    bool scanGpuActive() { return false; }
+    void quietConsole() {}
+    bool zcPresent(uint8_t *rec, uint32_t) { present(rec); return true; }
+    static void swapFired(void *, IOTimerEventSource *);
+#endif
     int fLock = 0;
     uint8_t fPending[SWEET_FB_SWAP_REC_SIZE] = {7}, fVsyncRec[SWEET_FB_SWAP_REC_SIZE] = {};
     SweetSurface *fPendHold[4] = {&surfaces[0]};
@@ -196,6 +241,7 @@ struct Queue {
     void present(uint8_t *record) { displayed = record[0]; }
 };
 static void IOLockUnlock(int) {}
+// PENDING_METHOD
 [[maybe_unused]] static void *IOMallocData(size_t n) { return std::malloc(n); }
 [[maybe_unused]] static void IOFreeData(void *p, size_t) { std::free(p); }
 static void queue_tick(Queue *fb, unsigned count) {
@@ -222,6 +268,47 @@ static void queue_tests() {
           "present the next ready frame without retaining or releasing it twice");
 #ifdef CHECK_DISPLAY_EPOCH
     check(q.fCurEpoch == q.fPendEpoch, "vsync must consume the generation of the pending frame");
+#endif
+#ifdef CHECK_SCAN_PENDING
+    Queue pending;
+    pending.flush = 1; pending.fScanoutQueuedAt = clock_now = 1000000;
+    queue_tick(&pending, 2);
+    check(pending.fDirty && !pending.calls && !pending.releases && !pending.displayed,
+          "do not consume, copy, or unpin while a direct scan is waiting for VIG0");
+    pending.fPending[0] = 12; pending.fPendHold[0] = &surfaces[1];
+    pending.flush = 0x20000; clock_now += 16667000;
+    queue_tick(&pending, 4);
+    check(pending.fDirty && pending.fPendHold[0] == &surfaces[1] && !pending.calls,
+          "CTL still pending: keep the newest queued swap");
+    pending.flush = 2;
+    queue_tick(&pending, 6);
+    queue_tick(&pending, 8);
+    check(!pending.fDirty && !pending.fScanoutQueuedAt && pending.displayed == 12 && pending.releases == 1,
+          "an unrelated pipe cannot block the last swap after input stops");
+    pending.fDirty = true; pending.fPendHold[0] = &surfaces[0]; pending.flush = 1;
+    pending.fScanoutQueuedAt = clock_now; clock_now += 33333999;
+    queue_tick(&pending, 10);
+    check(pending.fDirty && pending.releases == 1, "guard spans two complete refresh intervals");
+    pending.fPending[0] = 14; ++clock_now;
+    queue_tick(&pending, 12);
+    check(!pending.fDirty && pending.displayed == 14 && pending.releases == 2,
+          "a stuck flush cannot postpone the existing fallback forever");
+    pending.fScanoutQueuedAt = clock_now; pending.fEarly = false;
+    check(!pending.scanoutBusy(), "no dependency on a missing early timer");
+    Queue early;
+    early.flush = 1; early.fScanoutQueuedAt = clock_now;
+    Queue::swapFired(&early, &early.timer);
+    check(early.fDirty && early.fPendHold[0] == &surfaces[0] && !early.calls && !released &&
+          !early.displayed && early.timer.deadline > clock_now, "early path retains the swap and rearms");
+    early.fPending[0] = 21; early.fPendHold[0] = &surfaces[1]; ++early.fPendEpoch;
+    clock_now = early.timer.deadline; early.flush = 0;
+    Queue::swapFired(&early, &early.timer);
+    queue_tick(&early, 2);
+    check(!early.fDirty && !early.fPendHold[0] && early.calls == 1 && released == 1 &&
+          early.displayed == 21 && early.fCurEpoch == early.fPendEpoch && !early.releases,
+          "early callback presents the newest swap exactly once before vsync");
+    std::puts("PASS: early callback preserves holds, retries on latch and consumes once across vsync");
+    std::puts("PASS: pending scan, newest swap, final idle frame, bounded fallback and timer failure");
 #endif
     std::puts("PASS: vsync expires a swap once, never redisplays it, and presents its successor");
 }
@@ -312,6 +399,17 @@ def main():
             vsync = source.split("AppleCLCD::vsyncFired(OSObject *owner", 1)[1]
             queue = vsync.split("\n\t\treturn;\n\t}\n", 1)[1].split("\n\tif (fb->fZc)", 1)[0]
             harness = harness.replace("// VSYNC_FIXTURE", VSYNC_FIXTURE.replace("// QUEUE_BLOCK", queue))
+            if args.through is None or args.through >= 312:
+                method = runpy.run_path(str(repo / 'tools/raphael/test-official-gpu.py'))['method']
+                busy = method(source, 'bool\nAppleCLCD::scanoutBusy(void)')
+                early = method(source, 'void\nAppleCLCD::swapFired(OSObject *owner, IOTimerEventSource *)')
+                # Use only register definitions already in scope at the production method.
+                regs = re.findall(r'^#define SWEET_MDP_CTL(?:0|_FLUSH)\s+.*$', source[:source.index(busy)], re.M)
+                if len(regs) != 2:
+                    raise AssertionError('missing CTL register definitions before scanoutBusy')
+                bodies = (busy + '\n' + early).replace('AppleCLCD', 'Queue').replace('OSObject *', 'void *')
+                harness = '#define CHECK_SCAN_PENDING\n' + harness.replace('// CTL_DEFINES', '\n'.join(regs))
+                harness = harness.replace('// PENDING_METHOD', bodies)
             harness = harness.replace("// RUN_VSYNC", "queue_tests();")
         harness = harness.replace("// TIMER_TESTS", TIMER_TESTS if has_timer else "")
         harness = harness.replace("// RUN_TIMER", "timer_tests();" if has_timer else "")

@@ -348,7 +348,12 @@ bash native-metal/a640/build-ios.sh ../NativeMetal a640-out
 
 The script uses the pinned `13fdbead` checkout, iPhoneOS SDK and real ARM64
 barriers. The text stub declares eight imports from the system IOKit framework;
-it contains no code. The load path for the dylib is relative to the executable.
+it contains no code. The CLI links the encoder and Rust library directly. On
+Raphael, dyld rejected the original `@rpath` dependency before `main` when
+launched outside an app bundle. The standalone CLI needs no adjacent dylib.
+The WSL rebuild on kernel `4888936e-c046-382f-b564-facb5ea7894b` passed
+`--check-pixels`: all three BGRA8 operations matched the expected readback,
+and completed submissions advanced from 121 to 124 with no GPU recoveries.
 CI verifies ad hoc signatures, architecture, target, imports and exports without
 executing the iOS files. The host replay separately calls the same C consumer
 with the simulated IOKit symbols. The library is a standalone linear blit

@@ -1,0 +1,91 @@
+Raphael: defer replacement while the previous direct flush is outstanding
+
+On the single VIG0 pipe, writing a second address and geometry during a
+pending flush can change the frame being latched. Keep the newest pending
+swap in its existing slot instead. Both callbacks share a work loop. Use
+the existing latch timer, never sleep under fLock, and fall back to the
+original submission policy after two periods measured from the last kick.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -589,4 +589,6 @@
+ 	bool          fScanout, fScanoutTried, fScanoutOn;
+ 	uint64_t      fScanoutFrames, fScanoutRefused;
++	uint64_t      fScanoutQueuedAt;
++	bool          scanoutBusy(void);
+ 	uint32_t      scanoutIova(SweetSurface *s);
+ 	/*
+@@ -1089,4 +1091,5 @@
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	fVsyncUS = SWEET_FB_VSYNC_US;
++	fScanoutQueuedAt = 0;
+ 	{
+ 		uint32_t lp = 0;
+@@ -1318,5 +1321,6 @@
+ 	uint8_t *rec = NULL;
+ 	SweetSurface *taken[4] = {};
+-	const int gate = fb->fDirty && (count % fb->fFlushTicks) == 0 ? fb->gpuGateOpen(mach_absolute_time()) : 0;
++	const int gate = fb->fDirty && (count % fb->fFlushTicks) == 0 && !fb->scanoutBusy() ?
++	    fb->gpuGateOpen(mach_absolute_time()) : 0;
+ 	if (gate != 0) {
+ 		if (gate == 1) {
+@@ -1418,4 +1422,7 @@
+ 	fb->scanBlitPoll();     /* 0241: a GPU scan-out copy whose fence passed is scanned now */
+ 	fb->latchWatch();       /* 0217: while a frame is queued this timer comes back every 500 us */
++	if (fb->fWatching && fb->scanoutBusy()) {
++		return;     /* latchWatch armed the next check; leave fPendHold intact */
++	}
+ 	IOLockLock(fb->fLock);
+ 	const bool haveShow = fb->fLatePresent && fb->fShowValid;
+@@ -2361,6 +2368,26 @@
+ 	return true;
+ }
+ 
++/* The display work loop owns the kick timestamp. A new SwapEnd must not
++ * restart this deadline or a stream of swaps could postpone it forever. */
++bool
++AppleCLCD::scanoutBusy(void)
++{
++	if (fScanoutQueuedAt == 0 || !fEarly || !fScanoutOn || !sweet_board_raphael()) {
++		return false;
++	}
++	volatile uint32_t *flush = (volatile uint32_t *)(fMdp + SWEET_MDP_CTL0 + SWEET_MDP_CTL_FLUSH);
++	if ((*flush & fLastFlush) != 0) {
++		uint64_t cap;
++		nanoseconds_to_absolutetime(2ull * fVsyncUS * NSEC_PER_USEC, &cap);
++		if (mach_absolute_time() - fScanoutQueuedAt < cap) {
++			return true;
++		}
++	}
++	fScanoutQueuedAt = 0;
++	return false;
++}
++
+ /* Wait (sleeping) for the queued frame's latch, up to 20 ms, so it is not overwritten (0220). False: gave up. */
+ bool
+ AppleCLCD::waitReplace(void)
+@@ -2616,4 +2643,5 @@
+ 	}
+ 	fZcCount = 0;
+ 	fZcFront = false;
++	fScanoutQueuedAt = 0;
+ }
+@@ -2814,4 +2842,9 @@
+ 	fZcFront = true;
+ 	fLastFlush = sweet_scanout_flush_bits();        /* the pipe's own flush bits (VIG0/VIG1 + LM0 + CTL, 0272) */
++	fScanoutQueuedAt = mach_absolute_time();
++	fLatchSeenAbs = 0;
++	if (fCurSwapID != fSwapScanID) {
++		__atomic_store_n(&fSwapPrevScan, fSwapScanID, __ATOMIC_RELEASE);
++	}
+ 	__atomic_store_n(&fShotId, id, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&fSwapScanID, fCurSwapID, __ATOMIC_RELEASE);
+@@ -4240,4 +4273,8 @@
+ 		fZcFront = false;
+ 		fLastFlush = sweet_scanout_flush_bits();
++		fScanoutQueuedAt = mach_absolute_time();
++		if (fCurSwapID != fSwapScanID) {
++			__atomic_store_n(&fSwapPrevScan, fSwapScanID, __ATOMIC_RELEASE);
++		}
+ 		fLatchSeenAbs = 0;
+ 		__atomic_store_n(&fSwapScanID, fCurSwapID, __ATOMIC_RELEASE);
