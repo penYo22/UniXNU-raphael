@@ -57,10 +57,14 @@ for file in "$lib" "$cli"; do
     grep -Eq 'minos +18\.0(\.0)?$' "$out/$file.target"
 done
 grep -F '@rpath/libRaphaelA640.dylib' "$out/$cli.deps"
-grep -F '/System/Library/Frameworks/IOKit.framework/IOKit' "$out/$lib.deps"
+grep -F '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit ' "$out/$lib.deps"
 xcrun nm -gjU "$out/$lib" | sort > "$out/exports.txt"
+xcrun nm -uj "$out/$cli" | sort > "$out/$cli.imports"
 xcrun nm -uj "$out/$lib" | sort > "$out/imports.txt"
-for sym in open copy clear clear_pass finish close; do grep -Fx "_a640_$sym" "$out/exports.txt"; done
+for sym in open copy clear clear_pass finish close; do
+    grep -Fx "_a640_$sym" "$out/exports.txt"
+    grep -Fx "_a640_$sym" "$out/$cli.imports"
+done
 for sym in IOServiceMatching IOServiceGetMatchingService IOObjectRelease IOServiceOpen IOServiceClose \
            IOConnectCallStructMethod IOConnectMapMemory64 IOConnectUnmapMemory64 mach_task_self_; do
     grep -Fx "_$sym" "$out/imports.txt"

@@ -1,7 +1,7 @@
 --- !tapi-tbd
 tbd-version: 4
 targets: [ arm64-ios ]
-install-name: /System/Library/Frameworks/IOKit.framework/IOKit
+install-name: /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit
 exports:
   - targets: [ arm64-ios ]
     symbols: [ _IOServiceMatching, _IOServiceGetMatchingService, _IOObjectRelease,
