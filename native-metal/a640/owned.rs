@@ -1,5 +1,5 @@
 //! Private, connection-scoped WC allocations. No imported memory or caller VAs.
-use super::{CopyError, queue::{CopyQueue, Mapping, request}, sweet::Sweet};
+use super::{CopyError, queue::{CopyQueue, Mapping, Texture, request}, sweet::Sweet};
 use backend_xnu_adreno::{abi::*, transport::XnuAdrenoTransport, XnuAdrenoError as Error};
 
 pub(super) const PAGE: u64 = 4096;
@@ -87,19 +87,21 @@ impl Owned {
         Ok(mapping)
     }
 
-    pub fn submit(&mut self, batch: &[u8], src: &super::queue::Texture, dst: &super::queue::Texture,
-                  ib: &Mapping, pixels: &[u8]) -> Result<u64, CopyError> {
+    pub fn submit(&mut self, batch: &[u8], upload: Option<(&Texture, &[u8])>, dst: &Texture,
+                  ib: &Mapping) -> Result<u64, CopyError> {
         self.queue.idle()?; // before touching even the first source byte
-        let row = src.descriptor.width as usize * 4;
-        let pitch = src.descriptor.stride_bytes as usize;
         let [source, _, command] = self.bos.as_mut_slice() else { return Err(CopyError::InvalidLayout) };
-        for (s, d) in pixels.chunks_exact(row).zip(source.view_mut().chunks_exact_mut(pitch)) {
-            d[..row].copy_from_slice(s);
+        if let Some((src, pixels)) = upload {
+            let row = src.descriptor.width as usize * 4;
+            let pitch = src.descriptor.stride_bytes as usize;
+            for (s, d) in pixels.chunks_exact(row).zip(source.view_mut().chunks_exact_mut(pitch)) {
+                d[..row].copy_from_slice(s);
+            }
         }
-        self.queue.submit(batch, src, dst, ib, 0, command.view_mut())
+        self.queue.submit(batch, upload.map(|(src, _)| src), dst, ib, 0, command.view_mut())
     }
 
-    pub fn read(&mut self, timeout_ns: u64, dst: &super::queue::Texture, pixels: &mut [u8])
+    pub fn read(&mut self, timeout_ns: u64, dst: &Texture, pixels: &mut [u8])
         -> Result<(), CopyError> {
         self.queue.wait(timeout_ns)?;
         let row = dst.descriptor.width as usize * 4;

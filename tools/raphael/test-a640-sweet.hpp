@@ -4,12 +4,15 @@
 
 namespace replay {
 enum Case { normal, full, conflict, denied, noProbe, badInfo, shortAlloc, wrongVa,
-            badLease, mapFailed, shortView, unmapFailed, leaseFailed, lost, abandon, stale };
+            badLease, mapFailed, shortView, unmapFailed, leaseFailed, lost, abandon, stale,
+            clearRgba, clearBgra, tiny, wide, tall, lostClear, staleClear };
 static struct Fixture {
     Case which;
     SweetAdrenoUserClient *client;
     unsigned releases, closes, probes, allocations, collisions, submits, frees, leaseEnds;
     uint64_t firstTicket;
+    nm::a640::Texture src, dst;
+    std::vector<uint8_t> sourceSnapshot;
     std::vector<uint64_t> va;
     std::map<uint32_t, IOMemoryDescriptor *> views;
     std::map<uint64_t, IOMemoryDescriptor *> memory;
@@ -20,21 +23,38 @@ static struct Fixture {
 // checks CPU packing and readback, not hardware execution or coherency.
 static void retire() {
     assert(f.va.size() == 3 && published.size() == 13 && !published[6] && published[5] == f.va[2]);
-    auto src = testTexture(f.which == full, false), dst = testTexture(f.which == full, true);
-    src.backing.map.iova = f.va[0];
-    dst.backing.map.iova = f.va[1];
+    f.src.backing.map.iova = f.va[0];
+    f.dst.backing.map.iova = f.va[1];
     auto &ib = f.memory.at(published[5])->storage;
     assert(published[7] <= 252);
-    const auto regs = decodeCopy(std::span(ib).first(published[7] * 4), src, dst, published[5]);
-    auto &from = f.memory.at(regs.at(0xb4c2))->storage;
+    // The new scenarios issue clear, clear, copy, clear, clear, copy.
+    const bool clear = f.which >= clearRgba && f.submits % 3 != 0;
+    const auto regs = decodeBlit(std::span(ib).first(published[7] * 4), clear ? nullptr : &f.src, f.dst, published[5]);
     auto &to = f.memory.at(regs.at(0x8c18))->storage;
-    const size_t rows = regs.at(0xb4c1) >> 15, n = (regs.at(0xb4c1) & 0x7fffu) * 4;
-    const size_t read = (regs.at(0xb4c4) >> 9) * 64, write = regs.at(0x8c1a) * 64;
-    assert(read >= n && write >= n && rows * read <= from.size() && rows * write <= to.size());
+    const size_t rows = (regs.at(0x8406) >> 16) + 1, n = ((regs.at(0x8406) & 0xffff) + 1) * 4;
+    const size_t write = regs.at(0x8c1a) * 64;
+    assert(write >= n && rows * write <= to.size());
+    if (clear) {
+        assert(f.memory.at(f.va[0])->storage == f.sourceSnapshot);
+        uint8_t pixel[4];
+        for (unsigned i = 0; i < 4; ++i) pixel[i] = uint8_t(regs.at(0x8c2c + i));
+        if ((regs.at(0x8c17) >> 10) == 1) std::swap(pixel[0], pixel[2]);
+        for (size_t y = 0; y < rows; ++y)
+            for (size_t x = 0; x < n; x += 4) std::memcpy(to.data() + y * write + x, pixel, 4);
+    } else {
+        auto &from = f.memory.at(regs.at(0xb4c2))->storage;
+        const size_t read = (regs.at(0xb4c4) >> 9) * 64;
+        assert(read >= n && rows * read <= from.size());
+        for (size_t y = 0; y < rows; ++y) {
+            const auto *p = from.data() + y * read;
+            assert(std::all_of(p + n, p + read, [](uint8_t b) { return !b; }));
+            std::memcpy(to.data() + y * write, p, n);
+        }
+        if (f.which >= clearRgba) f.sourceSnapshot = from;
+    }
     for (size_t y = 0; y < rows; ++y) {
-        const auto *p = from.data() + y * read;
-        assert(std::all_of(p + n, p + read, [](uint8_t b) { return !b; }));
-        std::memcpy(to.data() + y * write, p, n);
+        const auto *p = to.data() + y * write;
+        assert(std::all_of(p + n, p + write, [](uint8_t b) { return !b; }));
     }
     completed = issued;
 }
@@ -77,6 +97,7 @@ int IOConnectMapMemory64(uint32_t port, uint32_t token, uint32_t task, uint64_t 
     IOOptionBits options = ~0u;
     assert(!f.client->clientMemoryForType(token, &options, &md) && md && !options);
     assert(f.views.emplace(token, md).second && f.memory.emplace(f.va.back(), md).second);
+    if (f.which >= clearRgba && f.va.size() == 1) f.sourceSnapshot = md->storage;
     *va = reinterpret_cast<uintptr_t>(md->storage.data());
     *len = f.which == shortView && f.va.size() == 3 ? 4095 : md->storage.size();
     return 0;
@@ -149,8 +170,9 @@ int IOConnectCallStructMethod(uint32_t port, uint32_t selector, const uint8_t *w
     } else if (op == NativeAdrenoMethodSubmit) {
         ++f.submits;
         if (f.submits == 1) std::memcpy(&f.firstTicket, out, sizeof(f.firstTicket));
-        if (f.which == stale && f.submits == 2) std::memcpy(out, &f.firstTicket, sizeof(f.firstTicket));
-        if (f.which == lost) *outLen = 4;
+        if ((f.which == stale || f.which == staleClear) && f.submits == 2)
+            std::memcpy(out, &f.firstTicket, sizeof(f.firstTicket));
+        if (f.which == lost || f.which == lostClear) *outLen = 4;
     }
     return 0;
 }
@@ -158,20 +180,38 @@ int IOConnectCallStructMethod(uint32_t port, uint32_t selector, const uint8_t *w
 } // namespace replay
 
 extern "C" void a640_test_session(bool full, bool openFailure, bool lost, bool abandon, bool stale);
+extern "C" void a640_test_clears(bool bgra, uint32_t w, uint32_t h, uint32_t srcPitch, uint32_t dstPitch,
+                                 bool lost, bool stale);
 
-static void testOwnedCopies() {
+static void testOwnedBlits() {
     using namespace replay;
     for (auto which : {normal, full, conflict, denied, noProbe, badInfo, shortAlloc, wrongVa, badLease,
-                       mapFailed, shortView, unmapFailed, leaseFailed, lost, abandon, stale}) {
+                       mapFailed, shortView, unmapFailed, leaseFailed, lost, abandon, stale,
+                       clearRgba, clearBgra, tiny, wide, tall, lostClear, staleClear}) {
         f = {};
         f.which = which;
+        const bool bgra = which == full || which == clearBgra;
+        f.src = testTexture(bgra, false);
+        f.dst = testTexture(bgra, true);
         const bool early = which >= denied && which <= shortView;
-        const bool firstPending = which == lost || which == abandon;
+        const bool firstPending = which == lost || which == abandon || which == lostClear;
         if (which == normal) issued = completed = UINT32_MAX - 1;
         if (which == conflict) assert(sweet_gpu_iova_reserve(GVM_END - 4096, 4096));
-        a640_test_session(which == full, early, which == lost, which == abandon, which == stale);
+        if (which >= clearRgba) {
+            auto &s = f.src.descriptor, &d = f.dst.descriptor;
+            if (which == tiny || which == wide || which == tall) {
+                s.width = d.width = which == wide ? 16384 : 1;
+                s.height = d.height = which == tall ? 16384 : 1;
+                s.stride_bytes = which == wide ? 65536 : 64;
+                d.stride_bytes = s.stride_bytes + 64;
+            }
+            a640_test_clears(bgra, d.width, d.height, s.stride_bytes, d.stride_bytes, which == lostClear, which == staleClear);
+        } else {
+            a640_test_session(which == full, early, which == lost, which == abandon, which == stale);
+        }
         assert(!f.client && f.releases == 1 && f.closes == (which != denied) && !onWait);
-        assert(f.probes == f.closes && f.submits == (early ? 0u : firstPending ? 1u : 2u));
+        const auto submits = which >= clearRgba && which <= tall ? 6u : 2u;
+        assert(f.probes == f.closes && f.submits == (early ? 0u : firstPending ? 1u : submits));
         if (which == normal) assert(issued == 1 && completed == 1);
         if (which == conflict) sweet_gpu_iova_free(GVM_END - 4096, 4096);
         assert(f.collisions == (which == conflict));
@@ -179,7 +219,7 @@ static void testOwnedCopies() {
         if (which == badLease) assert(f.leaseEnds == 1 && f.frees == 1);
         if (which == mapFailed) assert(f.leaseEnds == 2 && f.frees == 2);
         if (which == shortView) assert(f.leaseEnds == 3 && f.frees == 3);
-        if (firstPending || which == stale) {
+        if (firstPending || which == stale || which == staleClear) {
             assert(!f.frees && f.leaseEnds == 3 && pendingCall && live == 3);
             tick();
             assert(pendingCall && live == 3);
@@ -197,5 +237,6 @@ static void testOwnedCopies() {
         assert(f.views.empty() && !live && pages.empty() && !pendingCall && !a630_dev.bytes_mapped);
         assert(gvm_nfree == 1 && gvm_free[0].start == GVM_BASE && gvm_free[0].size == GVM_END - GVM_BASE);
     }
-    std::puts("PASS Sweet type-0 replay: A640 modeled pixels, IOVA collision, rollback, stale ticket, CP wrap and close (16 cases)");
+    std::puts("PASS Sweet type-0 replay: modeled A640 copy, IOVA collision, rollback, stale ticket, CP wrap and close (16 cases)");
+    std::puts("PASS Sweet type-0 replay: modeled texture/pass clears, RGBA/BGRA, 1x1 to 16384 edges, copy reuse, lost/stale replies (7 cases)");
 }

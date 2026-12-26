@@ -1,5 +1,5 @@
 //! One exclusive A640 command slot. The owning session controls all three BOs.
-//! This is a copy-only client, not an implementation of the A7xx renderer.
+//! Copies and both clear paths share one fence and the same recovery rules.
 use backend_xnu_adreno::{abi::*, transport::XnuAdrenoTransport, XnuAdrenoError};
 use native_metal_schema::NmResourceDescriptor;
 use std::sync::atomic::{fence, Ordering};
@@ -27,7 +27,7 @@ const _: () = {
 };
 unsafe extern "C" {
     fn nm_a640_supported(ctx: &Context) -> bool;
-    fn nm_a640_encode(ctx: &Context, batch: *const u8, len: usize, src: &Texture, dst: &Texture,
+    fn nm_a640_encode(ctx: &Context, batch: *const u8, len: usize, src: Option<&Texture>, dst: &Texture,
                       ib: &Mapping, offset: u64, cpu: *mut u8, capacity: usize,
                       out: &mut NativeAdrenoAbiSubmit) -> i32;
 }
@@ -56,7 +56,7 @@ pub(super) fn request<T: XnuAdrenoTransport>(io: &mut T, method: u32, input: &[u
 
 enum Slot { Free(u64), Pending(u64), Unknown }
 
-#[must_use = "retire the copy before reusing or unmapping the command BO"]
+#[must_use = "retire the blit before reusing or unmapping the command BO"]
 pub(crate) struct CopyQueue<T> {
     pub(super) io: T,
     ctx: Context,
@@ -93,7 +93,7 @@ impl<T: XnuAdrenoTransport> CopyQueue<T> {
         }
     }
 
-    pub fn submit(&mut self, batch: &[u8], src: &Texture, dst: &Texture,
+    pub fn submit(&mut self, batch: &[u8], src: Option<&Texture>, dst: &Texture,
                   ib: &Mapping, offset: u64, cpu: &mut [u8]) -> Result<u64, CopyError> {
         let last = self.idle()?;
         let mut submit = NativeAdrenoAbiSubmit::default();

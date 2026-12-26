@@ -4,15 +4,15 @@ mod a640;
 use backend_xnu_adreno::{
     XnuAdrenoError, abi::{NATIVE_ADRENO_TUNNEL_MAGIC, method}, transport::XnuAdrenoTransport,
 };
-use metal_plan::{CacheAction, CacheOwnershipTracker, CommandPlan, MemoryLimits, ResourceRegistry};
+use metal_plan::{CacheAction, CacheOwnershipTracker, CommandPlan, MemoryLimits, RenderPassDescriptor, ResourceRegistry};
 use native_metal_schema::{
-    BackendKind, CoherencyMode, ImageLayout, NmGpuAddress, NmResourceDescriptor,
+    BackendKind, CoherencyMode, CommandOpcode, ImageLayout, LoadAction, NmGpuAddress, NmResourceDescriptor,
     NmResourceToken, NmVisibilityContract, PixelFormat, ResourceKind, visibility_flags,
 };
-use a640::{CopyError, CopySession, queue::{CopyQueue, Mapping, Texture}};
+use a640::{Clear, CopyError, CopySession, queue::{CopyQueue, Mapping, Texture}};
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn a640_test_plan(full: bool, output: *mut u8, capacity: usize) -> usize {
+unsafe extern "C" fn a640_test_plan(full: bool, opcode: u16, output: *mut u8, capacity: usize) -> usize {
     let (format, w, h, src_stride, dst_stride, dst_va) = if full {
         (PixelFormat::Bgra8Unorm, 1080, 2340, 4352, 4608, 0x8200_0000u64)
     } else {
@@ -40,12 +40,27 @@ unsafe extern "C" fn a640_test_plan(full: bool, output: *mut u8, capacity: usize
     let src = texture(10, 0x8000_5000, src_stride, 1);
     let dst = texture(20, dst_va, dst_stride, 3);
     let mut plan = CommandPlan::new(640, BackendKind::XnuAdreno, 0, 0);
-    plan.blit_copy_texture(src, dst, w, h);
+    plan.set_chip_id(0x0604_0001);
     let mut cache = CacheOwnershipTracker::default();
-    cache.mark_cpu_written(src);
+    let pass = opcode == CommandOpcode::BeginPass as u16;
+    let expected: &[CacheAction] = if pass {
+        let rp = RenderPassDescriptor::sysmem_single_color(dst, w, h, LoadAction::Clear,
+            [0.25f32, 0.5, 0.75, 1.0].map(f32::to_bits));
+        plan.begin_render_pass_with_desc(rp, true).unwrap();
+        plan.end_render_pass().unwrap();
+        &[CacheAction::MakeGpuVisible(dst)]
+    } else if opcode == CommandOpcode::BlitClearTexture as u16 {
+        plan.blit_clear_texture(dst, [64, 128, 191, 255]);
+        &[]
+    } else {
+        assert_eq!(opcode, CommandOpcode::BlitCopyTexture as u16);
+        plan.blit_copy_texture(src, dst, w, h);
+        cache.mark_cpu_written(src);
+        &[CacheAction::MakeGpuVisible(src)]
+    };
     let batch = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
-    assert_eq!(batch.command_count, 1);
-    assert!(batch.required_cache_actions.contains(&CacheAction::MakeGpuVisible(src)));
+    assert_eq!(batch.command_count, if pass { 2 } else { 1 });
+    assert_eq!(batch.required_cache_actions, expected);
     assert_eq!(cache.prepare_for_cpu_read(&reg.get_live(dst).unwrap().descriptor), CacheAction::MakeCpuVisible(dst));
     let n = batch.batch_bytes.len();
     assert!(n <= capacity);
@@ -81,6 +96,7 @@ unsafe extern "C" fn a640_test_queue(client: usize, bytes: *const u8, len: usize
     let batch = unsafe { std::slice::from_raw_parts(bytes, len) };
     let cpu = unsafe { std::slice::from_raw_parts_mut(view, capacity) };
     let mut q = CopyQueue::open(Replay { client, submits: 0 }, 7).unwrap();
+    let src = Some(src);
     assert!(matches!(q.submit(&batch[..8], src, dst, ib, offset, cpu), Err(CopyError::Encode(-4))));
     let ticket = q.submit(batch, src, dst, ib, offset, cpu).unwrap();
     assert!(ticket > u32::MAX as u64);
@@ -135,4 +151,52 @@ extern "C" fn a640_test_session(full: bool, open_failure: bool, lost: bool, aban
     assert!(second.unwrap() > ticket);
     session.finish(5_000_000, &mut output).unwrap();
     assert!(input == output);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn a640_test_clears(bgra: bool, w: u32, h: u32, src_pitch: u32, dst_pitch: u32, lost: bool, stale: bool) {
+    let format = if bgra { PixelFormat::Bgra8Unorm } else { PixelFormat::Rgba8Unorm };
+    let mut session = CopySession::open(format, w, h, src_pitch, dst_pitch).unwrap();
+    let n = (w * h) as usize;
+    let input = [0x56, 0x78, 0xa3, 0xcd].repeat(n);
+    let mut out = vec![0xa5; 4 * n];
+    let mut last = 0;
+    for (index, (op, mut expected)) in [
+        (Clear::Texture([7, 139, 253, 0]), [7, 139, 253, 0]),
+        (Clear::RenderPass([0.25, 0.5, 0.75, 0.125]), [64, 128, 191, 32]),
+        (Clear::RenderPass([f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 1.25]), [0, 0, 255, 255]),
+        (Clear::RenderPass([-0.125, 0.0, 1.0, 0.5]), [0, 0, 255, 128]),
+    ].into_iter().enumerate() {
+        let result = session.clear(op);
+        if lost || (stale && index == 1) {
+            if lost {
+                assert!(matches!(result, Err(CopyError::Transport(XnuAdrenoError::AbiMismatch(_)))));
+            } else {
+                assert!(matches!(result, Err(CopyError::UnknownSubmission)));
+            }
+            assert!(matches!(session.clear(Clear::Texture([0; 4])), Err(CopyError::UnknownSubmission)));
+            assert!(matches!(session.submit(&input), Err(CopyError::UnknownSubmission)));
+            assert!(matches!(session.finish(0, &mut out), Err(CopyError::UnknownSubmission)));
+            return;
+        }
+        let ticket = result.unwrap();
+        assert!(ticket > last);
+        out.fill(0xa5);
+        assert!(matches!(session.finish(0, &mut out), Err(CopyError::Transport(XnuAdrenoError::IoKitError {
+            method: method::WAIT_FENCE, .. }))));
+        assert!(out.iter().all(|&x| x == 0xa5));
+        assert!(matches!(session.submit(&input), Err(CopyError::Pending(t)) if t == ticket));
+        assert!(matches!(session.clear(Clear::Texture([0; 4])), Err(CopyError::Pending(t)) if t == ticket));
+        session.finish(5_000_000, &mut out).unwrap();
+        if bgra { expected.swap(0, 2); }
+        assert!(out == expected.repeat(n));
+        last = ticket;
+        if index == 1 || index == 3 {
+            last = session.submit(&input).unwrap();
+            assert!(last > ticket);
+            assert!(matches!(session.clear(Clear::Texture([0; 4])), Err(CopyError::Pending(t)) if t == last));
+            session.finish(5_000_000, &mut out).unwrap();
+            assert!(out == input);
+        }
+    }
 }

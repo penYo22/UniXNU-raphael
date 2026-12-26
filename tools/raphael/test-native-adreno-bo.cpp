@@ -817,7 +817,8 @@ int main() {
         auto wc = std::span(memory->storage).first(cpu.bytes);
         const size_t offset = full ? 3072 : 0;
         checkRejectedCopies(ctx, batch, srcTex, dstTex, commands, wc);
-        assert(nm::a640::emit_copy(ctx, batch, srcTex, dstTex, commands, offset, wc, job.req) == NM_EMIT_OK);
+        checkClears(full, ctx, srcTex, dstTex, commands, wc);
+        assert(nm::a640::emit_blit(ctx, batch, &srcTex, dstTex, commands, offset, wc, job.req) == NM_EMIT_OK);
         const auto &entry = job.req.buffers[0];
         assert(job.req.buffer_count == 1 && entry.handle == commands.map.handle && entry.iova == GVM_BASE + offset);
         std::fill(wc.begin(), wc.end(), 0xa5);
@@ -831,7 +832,7 @@ int main() {
         assert(std::all_of(wc.begin(), wc.begin() + offset, untouched));
         assert(std::all_of(wc.begin() + offset + entry.bytes, wc.end(), untouched));
         const auto encoded = wc.subspan(offset, entry.bytes);
-        decodeCopy(encoded, srcTex, dstTex, entry.iova);
+        decodeBlit(encoded, &srcTex, dstTex, entry.iova);
         if (!full) firstCommands.assign(encoded.begin(), encoded.end());
         memory->release();
         assert(!endCpu(commands.map.handle, cpu.token));
@@ -846,7 +847,8 @@ int main() {
         assert(!live && pages.empty() && !pendingCall);
     }
     std::puts("PASS NativeMetal Rust planner -> A640 PM4 -> NTNL Submit/WaitFence: RGBA8 and 1080x2340 BGRA8, lost reply, deferred BO retirement");
-    testOwnedCopies();
+    std::puts("PASS A640 direct and render-pass clear IBs match; invalid CRC-correct commands, attachments and draws rejected");
+    testOwnedBlits();
 #endif
     // Display IB slots share the CP with Native jobs; filling all sixteen must not overwrite slot 0.
     constexpr uint64_t pool = 0x30000000ull;

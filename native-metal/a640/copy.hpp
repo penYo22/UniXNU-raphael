@@ -23,13 +23,13 @@ struct Context {
     uint64_t generation;
 };
 
-// A single full, unscaled linear texture copy on Sweet's default queue. The
-// caller owns the immutable input, a free WC-mapped IB slot, and both texture
-// leases. Apply the planner's cache actions and retire all three BOs by fence.
+// One full linear copy (src supplied) or solid clear (src == nullptr). The
+// caller owns the immutable input, a free WC-mapped IB slot and texture leases.
+// Apply the planner's cache actions and retire all affected BOs by fence.
 // The last 16 bytes of the slot are GPU timestamp scratch, not instructions.
 inline constexpr uint32_t slot_bytes = 1024;
-NmEmitStatus emit_copy(const Context &ctx, std::span<const uint8_t> batch,
-                       const Texture &src, const Texture &dst, const Mapping &ib,
+NmEmitStatus emit_blit(const Context &ctx, std::span<const uint8_t> batch,
+                       const Texture *src, const Texture &dst, const Mapping &ib,
                        uint64_t slot_offset, std::span<uint8_t> ib_cpu,
                        NativeAdrenoAbiSubmit &submit);
 } // namespace nm::a640

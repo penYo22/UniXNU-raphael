@@ -524,7 +524,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--compiler', default=os.environ.get('CXX', 'c++'))
     ap.add_argument('--sanitize', action='store_true')
-    ap.add_argument('--native-metal', type=Path, help='also compile the upstream Rust planner and A640 copy backend')
+    ap.add_argument('--native-metal', type=Path, help='also compile the upstream Rust planner and A640 copy/clear backend')
     args = ap.parse_args()
     repo = Path(__file__).resolve().parents[2]
     checker = runpy.run_path(str(repo / 'tools/raphael/check-patch-series.py'))

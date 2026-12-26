@@ -6,7 +6,7 @@ Status: the Sweet user client handles the NTNL probe, `QUERY`, `GET_DEVICE_INFO`
 single-ring `Submit`, `WaitFence` and deferred Native mapping reclaim. Patch
 0311 protects direct scanout and adds A640 state for the optional 2D copy.
 The `native-metal/a640` candidate opens a dedicated Sweet connection and
-owns the three buffers for a full linear texture copy. The host replay
+owns three buffers for full linear texture copies and clears. The host replay
 exercises NativeMetal planning, A6xx PM4, NativeAdreno v2 and modeled pixel
 readback. Apple Metal frontend integration, imports, manifests, shaders and
 3D rendering are still missing. No device test is claimed.
@@ -53,7 +53,7 @@ Raphael identifies as Adreno 640 (`0x06040001`) and already has an operating
 GMUv2/A6xx kernel path with a single ring, 4 KiB GPU page tables, a custom
 Sweet/DRM-MSM-style user-client ABI and explicit cache maintenance. The
 NativeAdreno ABI v2 backend instead expects its own versioned query, BO
-allocation/map/import, queue, submit-manifest and fence methods. The copy
+allocation/map/import, queue, submit-manifest and fence methods. The blit
 session uses the upstream Rust transport trait with Sweet's own service name
 and open type. It does not instantiate the upstream A740/A750 backend.
 
@@ -213,11 +213,27 @@ NativeMetal backend can render on A640.
 The C++20 [encoder](../native-metal/a640/copy.cpp) consumes the unmodified
 NativeMetal `CommandBatch` schema from `13fdbead63070f54d7f0a95dfbbac80874fc1c81`.
 It uses the pinned Mesa generated register fields and PM4 headers, not the
-A740 emitter. The only accepted command is `BlitCopyTexture` (24), linear
-RGBA8 or BGRA8 UNORM, identical source and destination formats and dimensions,
-one level, no rotation. Source and destination pitches may differ. The batch
-must contain two relocations (read, write). Its empty command resource slice
-is intentional: see `rust/metal-plan/src/batch_builder.rs` in that revision.
+A740 emitter. The session passes the chip ID from the validated A640 device
+query to the Rust planner. Only full, one-level, linear RGBA8 or BGRA8 UNORM
+surfaces are supported. One submission accepts exactly one of these operations:
+
+- `BlitCopyTexture` (24): identical formats and dimensions, no rotation.
+  Pitches may differ. Both dependencies are in relocations (read, write),
+  not the command resource slice.
+- `BlitClearTexture` (25): one writable destination, four raw RGBA channels
+  in `[0, 255]`. Wider channel values are rejected, not truncated.
+- `BeginPass` + `EndPass` (1, 2): one unsplittable, single-sample Sysmem
+  color attachment with Clear + Store and a read/write relocation. No draws,
+  arrays, resolves, extra attachments, depth, stencil or subrectangles. The
+  encoder matches the complete attachment and pass against the registered
+  texture. Float channels use the upstream UNORM8 rule: NaN and nonpositive
+  values become zero, values at or above one become 255, others round to the
+  nearest byte with halfway values rounded up.
+
+Both clears use A6xx solid-color `CP_BLIT` without a source texture. The four
+color registers are in logical RGBA order. Linear BGRA uses destination swap
+`WXYZ`; RGBA and byte-preserving copies use `WZYX`. A clear-only render pass
+therefore uses the 2D engine and does not establish a working 3D pipeline.
 
 The session supplies independent records for live owned mappings. The encoder
 checks the ABI v2 query, actual A640 ID, address widths and aperture, GMEM,
@@ -242,9 +258,13 @@ unwinds in reverse. User unmap precedes token return and free. An uncertain
 lease or failed teardown leaves the affected BO for connection close; the
 client does not guess a token or issue further frees for that BO.
 
-`CopySession::open(format, width, height, src_stride, dst_stride)` freezes one
-immutable plan and keeps its leases. `submit(&packed_input)` uploads tightly
-packed rows and returns a ticket. `finish(timeout_ns, &mut packed_output)` waits
+`CopySession::open(format, width, height, src_stride, dst_stride)` freezes a
+reusable copy plan. `submit(&packed_input)` uploads tightly packed rows and
+returns a ticket. Alternatively `clear(Clear::Texture([7, 139, 253, 0]))` or
+`clear(Clear::RenderPass([0.25, 0.5, 0.75, 1.0]))` freezes a destination-only
+plan and keeps its lease through completion or connection close. Only the
+pass requires making the destination GPU-visible before submission. All three
+operations use `finish(timeout_ns, &mut packed_output)`, which waits
 before copying back active pixels. WC mappings use ARM barriers at submit and
 completion. A timeout is retryable and leaves the output untouched. The
 [queue](../native-metal/a640/queue.rs) blocks both further uploads and command
@@ -273,7 +293,13 @@ links the real Sweet transport to host IOKit symbols. It decodes the IB addresse
 by the ring and models row copies from its registers. Sixteen cases cover two
 different packed inputs, real low-word wrap, stale and truncated receipts,
 reservation collisions, invalid replies, mapping and teardown failures, and
-dropping a pending job. C/C++ runs with ASan/UBSan; Rust uses debug checks.
+dropping a pending job. Seven further cases model solid fills and alternate
+them with copies. They cover 32×16 RGBA, 1080×2340 BGRA, 1×1, 16384×1 and
+1×16384, transparency, non-finite floats, padding, source preservation,
+timeouts and lost or stale clear receipts. Equivalent direct and pass colors
+must produce identical IBs. CRC-correct mutations of addresses, permissions,
+attachments and commands (including an inserted draw) must leave the whole
+command BO untouched. C/C++ runs with ASan/UBSan; Rust uses debug checks.
 This models pixels in CPU memory, not actual CP execution. Apple linking,
 ARM barriers, real IOKit and hardware coherency have not been verified. The
 Apple Metal frontend and existing NativeMetal host workflow do not link it.
@@ -306,7 +332,7 @@ AIR-to-NIR/A740 backend and does not supply a finished NativeMetal A640 port.
 5. Treat integration with iOS clients and compositor as separate milestones.
    A successful compile or a device query is not evidence of rendering.
 
-The copy path exercises part of steps 1–3. It does not authorize changing
+The copy and clear paths exercise part of steps 1–3. They do not justify changing
 the upstream supported-chip predicate or advertising a working renderer.
 
 ## Local build check
