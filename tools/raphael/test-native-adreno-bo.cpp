@@ -254,6 +254,7 @@ static void trace(const char *format, ...) {
 #undef printf
 
 #ifdef RAPHAEL_NM_A640
+#include "test-a640-sweet.hpp"
 extern "C" int32_t a640_test_call(uintptr_t id, const uint8_t *in, size_t len, uint8_t *out, size_t cap) {
     IOExternalMethodArguments args{in, len, cap ? out : nullptr, cap};
     auto *client = reinterpret_cast<SweetAdrenoUserClient *>(id);
@@ -845,6 +846,7 @@ int main() {
         assert(!live && pages.empty() && !pendingCall);
     }
     std::puts("PASS NativeMetal Rust planner -> A640 PM4 -> NTNL Submit/WaitFence: RGBA8 and 1080x2340 BGRA8, lost reply, deferred BO retirement");
+    testOwnedCopies();
 #endif
     // Display IB slots share the CP with Native jobs; filling all sixteen must not overwrite slot 0.
     constexpr uint64_t pool = 0x30000000ull;

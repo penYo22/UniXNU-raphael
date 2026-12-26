@@ -5,10 +5,11 @@ Status: the Sweet user client handles the NTNL probe, `QUERY`, `GET_DEVICE_INFO`
 `BoCpuMap`, `BoCpuUnmap` and `BoFree`. The offline 0310 candidate adds
 single-ring `Submit`, `WaitFence` and deferred Native mapping reclaim. Patch
 0311 protects direct scanout and adds A640 state for the optional 2D copy.
-The separate `native-metal/a640` candidate encodes a NativeMetal full linear
-texture copy into A6xx PM4 and submits it through NativeAdreno v2 in host
-replay. Imports, manifests, service integration, shaders and 3D rendering
-are still missing. No device test is claimed.
+The `native-metal/a640` candidate opens a dedicated Sweet connection and
+owns the three buffers for a full linear texture copy. The host replay
+exercises NativeMetal planning, A6xx PM4, NativeAdreno v2 and modeled pixel
+readback. Apple Metal frontend integration, imports, manifests, shaders and
+3D rendering are still missing. No device test is claimed.
 The original host-build and research revisions are:
 
 - NativeMetal `349bfcfeed21fd55cd4c430c852b0ff76539a725`
@@ -52,9 +53,9 @@ Raphael identifies as Adreno 640 (`0x06040001`) and already has an operating
 GMUv2/A6xx kernel path with a single ring, 4 KiB GPU page tables, a custom
 Sweet/DRM-MSM-style user-client ABI and explicit cache maintenance. The
 NativeAdreno ABI v2 backend instead expects its own versioned query, BO
-allocation/map/import, queue, submit-manifest and fence methods. Reusing
-NativeMetal's Rust XNU transport against the current Sweet service would fail
-at the interface boundary.
+allocation/map/import, queue, submit-manifest and fence methods. The copy
+session uses the upstream Rust transport trait with Sweet's own service name
+and open type. It does not instantiate the upstream A740/A750 backend.
 
 The A740 PM4 emitter and A640's PM4 command processor are also not interchangeable.
 The A640 front end needs an A6xx shader compiler/emitter path and verified
@@ -218,7 +219,7 @@ one level, no rotation. Source and destination pitches may differ. The batch
 must contain two relocations (read, write). Its empty command resource slice
 is intentional: see `rust/metal-plan/src/batch_builder.rs` in that revision.
 
-The caller supplies independent records for live owned mappings. The encoder
+The session supplies independent records for live owned mappings. The encoder
 checks the ABI v2 query, actual A640 ID, address widths and aperture, GMEM,
 cache policy, resource generation, full descriptors, CRC, pitches, ranges,
 permissions and BO separation before touching command memory. It never treats
@@ -226,13 +227,30 @@ a Metal token as a Native handle. A 1 KiB slot ends with 16 bytes reserved for
 the CCU timestamp; the kernel receives only the instruction bytes. There is no
 support for host imports, UBWC, texture views, nested IBs, metadata or draws.
 
-The Rust [copy queue](../native-metal/a640/queue.rs) uses the upstream
-`XnuAdrenoTransport` trait on a caller-supplied connection and a leased WC
-command mapping. It rejects mailbox-only transports. Only a successful wait
-on the full 64-bit ticket frees its slot. A timeout leaves it busy; a lost or
-truncated submit reply makes the queue unusable. The owner must then close the
-client and must not recycle the same storage. The caller retains the mappings
-and planner leases; the wrapper does not discover a service or import surfaces.
+The Rust [CopySession](../native-metal/a640/lib.rs) opens a dedicated
+[`SweetAdreno630` type-0 connection](../native-metal/a640/sweet.rs) as specified
+by [SweetAdrenoABI.h](../xnu/gpu-abi/sweet_adreno_abi.h). It probes NTNL on
+selector 0 and checks the encoder's device contract before allocation. This
+does not advertise an AGX service or change the upstream chip predicate.
+
+The [owner](../native-metal/a640/owned.rs) allocates an RO source, RW destination
+and RW command BO (for timestamp scratch), including three WC CPU views. The
+allocator tries up to 32 descending addresses on `BoMap` reservation conflicts
+only. This is a bounded search, not per-client VA isolation. CPU views can be
+larger than the requested BO; accesses stop at the logical size. Partial setup
+unwinds in reverse. User unmap precedes token return and free. An uncertain
+lease or failed teardown leaves the affected BO for connection close; the
+client does not guess a token or issue further frees for that BO.
+
+`CopySession::open(format, width, height, src_stride, dst_stride)` freezes one
+immutable plan and keeps its leases. `submit(&packed_input)` uploads tightly
+packed rows and returns a ticket. `finish(timeout_ns, &mut packed_output)` waits
+before copying back active pixels. WC mappings use ARM barriers at submit and
+completion. A timeout is retryable and leaves the output untouched. The
+[queue](../native-metal/a640/queue.rs) blocks both further uploads and command
+writes until the full ticket retires. A missing, truncated, non-increasing or
+zero-low-word receipt requires dropping the session. Pending or ambiguous work
+uses 0310's connection drain and deferred reclaim rather than `BoFree`.
 
 Reproduce with the checkout above, Rust 2024 (`RUSTC` defaults to `rustc`),
 Clang and Python on Linux. The script builds three local Rust crates directly,
@@ -250,10 +268,15 @@ checks the planner's cache actions, and runs the C++ encoder and Rust queue
 through an in-process transport that calls Sweet's replayed `externalMethod`.
 It checks PM4 and ring addresses, busy handles, truncated replies, deferred
 reclaim of all three BOs, and byte equality with the kernel 2D copy at matching
-addresses. C/C++ runs with ASan/UBSan; Rust uses normal debug checks. The
-hardware, ARM barriers, IOKit memory objects and completion remain simulated.
-No pixels were rendered. This is not linked into the Apple Metal frontend,
-and the existing NativeMetal host workflow still targets its older revision.
+addresses. A second [IOKit fixture](../tools/raphael/test-a640-sweet.hpp)
+links the real Sweet transport to host IOKit symbols. It decodes the IB addressed
+by the ring and models row copies from its registers. Sixteen cases cover two
+different packed inputs, real low-word wrap, stale and truncated receipts,
+reservation collisions, invalid replies, mapping and teardown failures, and
+dropping a pending job. C/C++ runs with ASan/UBSan; Rust uses debug checks.
+This models pixels in CPU memory, not actual CP execution. Apple linking,
+ARM barriers, real IOKit and hardware coherency have not been verified. The
+Apple Metal frontend and existing NativeMetal host workflow do not link it.
 
 ## Same-SoC source
 

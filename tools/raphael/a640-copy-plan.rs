@@ -1,6 +1,6 @@
 // Build real frozen CommandBatch records with NativeMetal's unmodified planner.
-#[path = "../../native-metal/a640/queue.rs"]
-mod queue;
+#[path = "../../native-metal/a640/lib.rs"]
+mod a640;
 use backend_xnu_adreno::{
     XnuAdrenoError, abi::{NATIVE_ADRENO_TUNNEL_MAGIC, method}, transport::XnuAdrenoTransport,
 };
@@ -9,7 +9,7 @@ use native_metal_schema::{
     BackendKind, CoherencyMode, ImageLayout, NmGpuAddress, NmResourceDescriptor,
     NmResourceToken, NmVisibilityContract, PixelFormat, ResourceKind, visibility_flags,
 };
-use queue::{CopyError, CopyQueue, Mapping, Texture};
+use a640::{CopyError, CopySession, queue::{CopyQueue, Mapping, Texture}};
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn a640_test_plan(full: bool, output: *mut u8, capacity: usize) -> usize {
@@ -80,16 +80,59 @@ unsafe extern "C" fn a640_test_queue(client: usize, bytes: *const u8, len: usize
                                     dst: &Texture, ib: &Mapping, offset: u64, view: *mut u8, capacity: usize) {
     let batch = unsafe { std::slice::from_raw_parts(bytes, len) };
     let cpu = unsafe { std::slice::from_raw_parts_mut(view, capacity) };
-    let mut io = Replay { client, submits: 0 };
-    let mut q = CopyQueue::open(&mut io, 7, ib, cpu, offset).unwrap();
-    assert!(matches!(q.submit(&batch[..8], src, dst), Err(CopyError::Encode(-4))));
-    let ticket = q.submit(batch, src, dst).unwrap();
+    let mut q = CopyQueue::open(Replay { client, submits: 0 }, 7).unwrap();
+    assert!(matches!(q.submit(&batch[..8], src, dst, ib, offset, cpu), Err(CopyError::Encode(-4))));
+    let ticket = q.submit(batch, src, dst, ib, offset, cpu).unwrap();
     assert!(ticket > u32::MAX as u64);
     assert!(matches!(q.wait(0), Err(CopyError::Transport(XnuAdrenoError::IoKitError { method: method::WAIT_FENCE, .. }))));
-    assert!(matches!(q.submit(&[], src, dst), Err(CopyError::Pending(f)) if f == ticket));
+    assert!(matches!(q.submit(&[], src, dst, ib, offset, cpu), Err(CopyError::Pending(f)) if f == ticket));
     q.wait(5_000_000).unwrap();
-    assert!(matches!(q.submit(batch, src, dst), Err(CopyError::Transport(XnuAdrenoError::AbiMismatch(_)))));
-    assert!(matches!(q.submit(batch, src, dst), Err(CopyError::UnknownSubmission)));
+    assert!(matches!(q.submit(batch, src, dst, ib, offset, cpu), Err(CopyError::Transport(XnuAdrenoError::AbiMismatch(_)))));
+    assert!(matches!(q.submit(batch, src, dst, ib, offset, cpu), Err(CopyError::UnknownSubmission)));
     assert!(matches!(q.wait(0), Err(CopyError::UnknownSubmission)));
-    assert_eq!(io.submits, 2);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn a640_test_session(full: bool, open_failure: bool, lost: bool, abandon: bool, stale: bool) {
+    let (format, w, h, src_stride, dst_stride) = if full {
+        (PixelFormat::Bgra8Unorm, 1080, 2340, 4352, 4608)
+    } else {
+        (PixelFormat::Rgba8Unorm, 32, 16, 256, 320)
+    };
+    assert!(matches!(CopySession::open(format, w, h, src_stride - 1, dst_stride), Err(CopyError::InvalidLayout)));
+    let session = CopySession::open(format, w, h, src_stride, dst_stride);
+    if open_failure { assert!(session.is_err()); return; }
+    let mut session = session.unwrap();
+    let mut input: Vec<u8> = (0..w * h * 4).map(|n| (n ^ (n >> 8) ^ (n >> 16)) as u8).collect();
+    let mut output = vec![0x4f; input.len()];
+    assert!(matches!(session.finish(0, &mut output), Err(CopyError::NoSubmission)));
+    assert!(matches!(session.submit(&input[1..]), Err(CopyError::InvalidLayout)));
+    let result = session.submit(&input);
+    if lost {
+        assert!(matches!(result, Err(CopyError::Transport(XnuAdrenoError::AbiMismatch(_)))));
+        assert!(matches!(session.submit(&output), Err(CopyError::UnknownSubmission)));
+        assert!(matches!(session.finish(0, &mut output), Err(CopyError::UnknownSubmission)));
+        return;
+    }
+    let ticket = result.unwrap();
+    assert!(matches!(session.finish(0, &mut output[1..]), Err(CopyError::InvalidLayout)));
+    assert!(matches!(session.finish(0, &mut output), Err(CopyError::Transport(XnuAdrenoError::IoKitError {
+        method: method::WAIT_FENCE, .. }))));
+    assert!(output.iter().all(|b| *b == 0x4f));
+    assert!(matches!(session.submit(&output), Err(CopyError::Pending(f)) if f == ticket));
+    if abandon { return; }
+    session.finish(5_000_000, &mut output).unwrap();
+    assert!(input == output);
+    assert!(matches!(session.finish(0, &mut output), Err(CopyError::NoSubmission)));
+    for b in &mut input { *b ^= 0xff; }
+    let second = session.submit(&input);
+    if stale {
+        assert!(matches!(second, Err(CopyError::UnknownSubmission)));
+        assert!(matches!(session.finish(0, &mut output), Err(CopyError::UnknownSubmission)));
+        assert!(matches!(session.submit(&output), Err(CopyError::UnknownSubmission)));
+        return;
+    }
+    assert!(second.unwrap() > ticket);
+    session.finish(5_000_000, &mut output).unwrap();
+    assert!(input == output);
 }

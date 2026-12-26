@@ -159,6 +159,10 @@ NmEmitStatus emit_copy(const Context &ctx, std::span<const uint8_t> batch,
 
 // Rust's #[repr(C)] records use NativeMetal's schema and NativeAdreno's wire
 // types directly. No std::span, C++ container or exception crosses the ABI.
+extern "C" bool nm_a640_supported(const nm::a640::Context *ctx) {
+    return ctx && nm::a640::supported(*ctx);
+}
+
 extern "C" int32_t nm_a640_encode(const nm::a640::Context *context, const uint8_t *batch, size_t len,
                                   const nm::a640::Texture *src, const nm::a640::Texture *dst,
                                   const nm::a640::Mapping *ib, uint64_t offset, uint8_t *view,

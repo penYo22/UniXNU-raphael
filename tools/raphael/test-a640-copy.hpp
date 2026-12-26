@@ -86,7 +86,7 @@ static void checkRejectedCopies(nm::a640::Context ctx, std::vector<uint8_t> byte
 }
 
 // Read the packet stream as the CP would, without Mesa's register builders.
-static void decodeCopy(std::span<const uint8_t> bytes, const nm::a640::Texture &src,
+static auto decodeCopy(std::span<const uint8_t> bytes, const nm::a640::Texture &src,
                        const nm::a640::Texture &dst, uint64_t va) {
     assert(!bytes.empty() && !(bytes.size() & 3) && bytes.size() <= nm::a640::slot_bytes - 16);
     std::vector<uint32_t> words(bytes.size() / 4);
@@ -105,6 +105,7 @@ static void decodeCopy(std::span<const uint8_t> bytes, const nm::a640::Texture &
         } else if (((header >> 16) & 0x7f) == 44) {
             assert(!copied && count == 1 && words[i] == 3);
             assert(regs.at(0xb4c2) == src.backing.map.iova && regs.at(0x8c18) == dst.backing.map.iova);
+            assert(!regs.at(0xb4c3) && !regs.at(0x8c19));
             assert(regs.at(0xb4c1) == (s.width | (s.height << 15)));
             assert(regs.at(0x8406) == ((s.width - 1) | ((s.height - 1) << 16)));
             assert((regs.at(0xb4c4) >> 9) * 64 == s.stride_bytes && regs.at(0x8c1a) * 64 == d.stride_bytes);
@@ -117,4 +118,5 @@ static void decodeCopy(std::span<const uint8_t> bytes, const nm::a640::Texture &
         i += count;
     }
     assert(flushed);
+    return regs;
 }
