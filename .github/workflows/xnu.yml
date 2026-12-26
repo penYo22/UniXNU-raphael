@@ -33,7 +33,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main, codex/raphael-nativemetal-a640-port]
+    branches: [main, codex/raphael-nativemetal-a640-port, codex/a640-ios18-build]
     paths:
       - "xnu/patches-11215/**"
       - "wifi/lx/**"
@@ -54,6 +54,35 @@ env:
   CACHE_VERSION: v2
 
 jobs:
+  a640-ios:
+    if: ${{ github.ref == 'refs/heads/codex/a640-ios18-build' && !inputs.native_only }}
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+      RUSTUP_TOOLCHAIN: 1.93.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare pinned NativeMetal and iOS Rust target
+        run: |
+          xcrun --sdk iphoneos --show-sdk-version
+          rustup toolchain install 1.93.1 --profile minimal --target aarch64-apple-ios
+          git init -q "$RUNNER_TEMP/NativeMetal"
+          git -C "$RUNNER_TEMP/NativeMetal" fetch --depth 1 https://github.com/UniXNU/NativeMetal.git 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          git -C "$RUNNER_TEMP/NativeMetal" checkout -q --detach FETCH_HEAD
+      - name: Link and verify A640 arm64 library and consumer
+        run: bash native-metal/a640/build-ios.sh "$RUNNER_TEMP/NativeMetal" a640-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raphael-a640-ios-${{ github.sha }}
+          path: a640-out/
+          if-no-files-found: error
+          retention-days: 7
+
   native-loc:
     runs-on: macos-15-intel
     timeout-minutes: 15

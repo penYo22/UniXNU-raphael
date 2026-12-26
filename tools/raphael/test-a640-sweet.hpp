@@ -5,7 +5,7 @@
 namespace replay {
 enum Case { normal, full, conflict, denied, noProbe, badInfo, shortAlloc, wrongVa,
             badLease, mapFailed, shortView, unmapFailed, leaseFailed, lost, abandon, stale,
-            clearRgba, clearBgra, tiny, wide, tall, lostClear, staleClear };
+            clearRgba, clearBgra, tiny, wide, tall, lostClear, staleClear, cAbi };
 static struct Fixture {
     Case which;
     SweetAdrenoUserClient *client;
@@ -180,6 +180,7 @@ int IOConnectCallStructMethod(uint32_t port, uint32_t selector, const uint8_t *w
 } // namespace replay
 
 extern "C" void a640_test_session(bool full, bool openFailure, bool lost, bool abandon, bool stale);
+extern "C" int a640_check_pixels(void);
 extern "C" void a640_test_clears(bool bgra, uint32_t w, uint32_t h, uint32_t srcPitch, uint32_t dstPitch,
                                  bool lost, bool stale);
 
@@ -187,7 +188,7 @@ static void testOwnedBlits() {
     using namespace replay;
     for (auto which : {normal, full, conflict, denied, noProbe, badInfo, shortAlloc, wrongVa, badLease,
                        mapFailed, shortView, unmapFailed, leaseFailed, lost, abandon, stale,
-                       clearRgba, clearBgra, tiny, wide, tall, lostClear, staleClear}) {
+                       clearRgba, clearBgra, tiny, wide, tall, lostClear, staleClear, cAbi}) {
         f = {};
         f.which = which;
         const bool bgra = which == full || which == clearBgra;
@@ -197,7 +198,10 @@ static void testOwnedBlits() {
         const bool firstPending = which == lost || which == abandon || which == lostClear;
         if (which == normal) issued = completed = UINT32_MAX - 1;
         if (which == conflict) assert(sweet_gpu_iova_reserve(GVM_END - 4096, 4096));
-        if (which >= clearRgba) {
+        if (which == cAbi) {
+            f.src.descriptor.pixel_format = f.dst.descriptor.pixel_format = NM_FMT_BGRA8_UNORM;
+            assert(!a640_check_pixels());
+        } else if (which >= clearRgba) {
             auto &s = f.src.descriptor, &d = f.dst.descriptor;
             if (which == tiny || which == wide || which == tall) {
                 s.width = d.width = which == wide ? 16384 : 1;
@@ -210,7 +214,7 @@ static void testOwnedBlits() {
             a640_test_session(which == full, early, which == lost, which == abandon, which == stale);
         }
         assert(!f.client && f.releases == 1 && f.closes == (which != denied) && !onWait);
-        const auto submits = which >= clearRgba && which <= tall ? 6u : 2u;
+        const auto submits = which == cAbi ? 3u : which >= clearRgba && which <= tall ? 6u : 2u;
         assert(f.probes == f.closes && f.submits == (early ? 0u : firstPending ? 1u : submits));
         if (which == normal) assert(issued == 1 && completed == 1);
         if (which == conflict) sweet_gpu_iova_free(GVM_END - 4096, 4096);
@@ -239,4 +243,5 @@ static void testOwnedBlits() {
     }
     std::puts("PASS Sweet type-0 replay: modeled A640 copy, IOVA collision, rollback, stale ticket, CP wrap and close (16 cases)");
     std::puts("PASS Sweet type-0 replay: modeled texture/pass clears, RGBA/BGRA, 1x1 to 16384 edges, copy reuse, lost/stale replies (7 cases)");
+    std::puts("PASS A640 C consumer -> Rust sessions -> encoder -> Sweet replay: BGRA clear/pass/copy");
 }

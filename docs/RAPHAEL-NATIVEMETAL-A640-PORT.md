@@ -335,6 +335,26 @@ AIR-to-NIR/A740 backend and does not supply a finished NativeMetal A640 port.
 The copy and clear paths exercise part of steps 1–3. They do not justify changing
 the upstream supported-chip predicate or advertising a working renderer.
 
+## iOS 18 arm64 development artifacts
+
+The `codex/a640-ios18-build` XNU workflow also builds `libRaphaelA640.dylib`,
+its [C header](../native-metal/a640/a640.h) and an independently linked
+`raphael-a640-check` consumer. Build on macOS with Xcode 16.2, Rust 1.93.1
+and the `aarch64-apple-ios` standard library:
+
+```sh
+bash native-metal/a640/build-ios.sh ../NativeMetal a640-out
+```
+
+The script uses the pinned `13fdbead` checkout, iPhoneOS SDK and real ARM64
+barriers. The text stub declares eight imports from the system IOKit framework;
+it contains no code. The load path for the dylib is relative to the executable.
+CI verifies ad hoc signatures, architecture, target, imports and exports without
+executing the iOS files. The host replay separately calls the same C consumer
+with the simulated IOKit symbols. The library is a standalone linear blit
+backend, not a system Metal plugin. Packaging the kernel in `boot.img` does
+not install the user-space binaries into the root filesystem.
+
 ## Local build check
 
 Ubuntu is installed and starts under WSL2. The earlier “Ubuntu is not

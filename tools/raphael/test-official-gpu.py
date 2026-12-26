@@ -513,9 +513,12 @@ def native_bo_test(tmp, cpp, gpu, fb, compiler, flags, repo, upstream):
     if upstream:
         libs = [build_copy_replay(upstream, tmp), '-lpthread', '-ldl', '-lm']
         backend = repo / 'native-metal/a640'
+        consumer = tmp / 'a640-check.o'
+        subprocess.run([compiler, *flags, '-x', 'c', '-std=c11', '-DA640_HOST_REPLAY', '-c',
+                        backend / 'check.c', '-o', consumer], check=True)
         mesa = upstream / 'cpp/pm4-a740/third_party/mesa-registers/generated'
         build.extend(['-std=c++20', '-DRAPHAEL_NM_A640', '-I' + str(backend),
-                      '-I' + str(upstream / 'schema/include'), '-isystem', str(mesa), backend / 'copy.cpp'])
+                      '-I' + str(upstream / 'schema/include'), '-isystem', str(mesa), backend / 'copy.cpp', consumer])
     subprocess.run([*build, str(test), *libs, '-o', str(binary)], check=True)
     subprocess.run([str(binary)], cwd=tmp, check=True, timeout=20)
 

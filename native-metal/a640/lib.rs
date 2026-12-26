@@ -1,5 +1,6 @@
 //! Owned, fixed-layout A640 linear copy and clear session. This does not register an
 //! Apple Metal device. Link with copy.cpp and the three pinned Rust crates.
+mod ffi;
 mod owned;
 pub(crate) mod queue;
 mod sweet;
