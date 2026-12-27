@@ -1,0 +1,149 @@
+Raphael: opt-in read-only preflight for the rear wide sensor
+
+No boot-time work. A root read of kern.raphael_camera with raphael_cam=1
+samples GCC and TLMM and checks four VRM names in the existing cmd-db
+mapping. No CAM_CC access behind a potentially stopped AHB, RPMh
+transaction, power sequence, pin change, bus transfer or DMA.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -119,6 +119,7 @@
+ bsd/dev/sweet_fb.c			standard
+ bsd/dev/sweet_scanout.c		standard
+ bsd/dev/raphael_dsi.c			standard
++bsd/dev/raphael_camera.c		standard
+ bsd/dev/hakios.wifi.c		standard
+ bsd/dev/hakios.wlfw.c		standard
+ bsd/dev/hakios.qmi.c		standard
+--- /dev/null
++++ b/bsd/dev/raphael_camera.c
+@@ -0,0 +1,96 @@
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/sysctl.h>
++#include <sys/kauth.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include "sweet_board.h"
++#include "raphael_imx586.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern unsigned raphael_camera_vrm_mask(void);
++
++/* SM8150 GCC camera AHB/XO branches and Raphael CCI0 master 0, sensor 0.
++ * Xiaomi pinctrl-sm8150.c: NORTH + 0x1000 * pin except GPIO28 (EAST).
++ * Each mapping covers one aligned 16K page. No user-selected addresses. */
++static const struct {
++	const char *name;
++	uint32_t page, offset;
++} rc_regs[] = {
++	{ "gcc",   0x00108000, 0x3008 },
++	{ "mclk",  0x0390c000, 0x1000 },
++	{ "sda",   0x03910000, 0x1000 },
++	{ "scl",   0x03910000, 0x2000 },
++	{ "reset", 0x0351c000, 0x0000 },
++	{ "vdig",  0x03958000, 0x2000 },
++	{ "vio",   0x03960000, 0x1000 },
++};
++static vm_offset_t rc_base[sizeof(rc_regs) / sizeof(rc_regs[0])];
++static unsigned rc_busy;
++
++static int
++rc_snapshot(char *text, size_t cap)
++{
++	size_t used = 0;
++	for (unsigned i = 0; i < sizeof(rc_regs) / sizeof(rc_regs[0]); ++i) {
++		if (!rc_base[i]) {
++			if (i && rc_regs[i].page == rc_regs[i - 1].page) {
++				rc_base[i] = rc_base[i - 1];
++			} else {
++				rc_base[i] = ml_io_map(rc_regs[i].page, 0x4000);
++			}
++			if (!rc_base[i]) {
++				return ENXIO;
++			}
++		}
++		vm_offset_t at = rc_base[i] + rc_regs[i].offset;
++		uint32_t a = *(const volatile uint32_t *)at;
++		uint32_t b = *(const volatile uint32_t *)(at + (i ? 4 : 0x3c));
++		if (a == 0xffffffffu || b == 0xffffffffu) {
++			return EIO;
++		}
++		int n = i ? snprintf(text + used, cap - used, " %s=%03x:%x", rc_regs[i].name,
++		    a & 0x3ffu, b & 3u) : snprintf(text, cap,
++		    "raphael_camera v1 port=0 id_read=0 expected=%04x addr=%02x reg=%04x "
++		    "vrm_mask=%x gcc_ahb=%08x gcc_xo=%08x", RC_MAIN_ID, RC_MAIN_ADDR,
++		    RC_MAIN_ID_REG, raphael_camera_vrm_mask(), a, b);
++		if (n < 0 || (size_t)n >= cap - used) {
++			return EOVERFLOW;
++		}
++		used += (size_t)n;
++	}
++	return 0;
++}
++
++static int
++raphael_camera_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char text[256];
++	int mode = 0;
++	if (req->newptr != USER_ADDR_NULL || !kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	if (!sweet_board_raphael() || !PE_parse_boot_argn("raphael_cam", &mode, sizeof(mode)) || mode != 1) {
++		return ENOTSUP;
++	}
++	if (req->oldptr == USER_ADDR_NULL) {
++		return SYSCTL_OUT(req, NULL, sizeof(text));
++	}
++	if (__atomic_exchange_n(&rc_busy, 1u, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	int error = rc_snapshot(text, sizeof(text));
++	__atomic_store_n(&rc_busy, 0u, __ATOMIC_RELEASE);
++	if (error) {
++		return error;
++	}
++	return sysctl_handle_string(oidp, text, sizeof(text), req);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, raphael_camera, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, raphael_camera_sysctl, "A", "Raphael rear sensor GPIO and GCC snapshot (raphael_cam=1)");
++#endif
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -709,6 +709,30 @@
+ 	return (int)kind;
+ }
+ 
++/* Reuse the checked, read-only database lookup. Never start the GPU or
++ * create a mapping here. This reports names, not enabled regulators. */
++unsigned raphael_camera_vrm_mask(void);
++unsigned
++raphael_camera_vrm_mask(void)
++{
++	static const char *const names[] = { "ldoa17", "bobc1", "smpa5", "smpc8" };
++	uint32_t addr[4] = { 0 };
++	unsigned mask = 0;
++	if (gb != &gpu_board_a640 || !cmddb) {
++		return 0;
++	}
++	for (unsigned i = 0; i < 4; ++i) {
++		if (cmddb_lookup(names[i], &addr[i], NULL, 0, NULL) != 4 || (addr[i] >> 16) != 4) {
++			continue;
++		}
++		for (unsigned j = 0; j < i; ++j) {
++			if ((mask & (1u << j)) && addr[j] == addr[i]) return 0;
++		}
++		mask |= 1u << i;
++	}
++	return mask;
++}
++
+ /*
+  * BCM resource: address and its 8-byte aux record (struct bcm_db: u32 unit,
+  * u16 width, u8 vcd, u8 reserved), as KGSL/Linux qcom_icc_bcm_init read it.
