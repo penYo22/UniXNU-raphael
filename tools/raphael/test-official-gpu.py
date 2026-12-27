@@ -282,7 +282,8 @@ def stats_test(tmp, source, cache, compiler, sanitize):
     maximum = {'llu': 'ULLONG_MAX', 'u': 'UINT_MAX', 'd': 'INT_MIN'}
     values = [repr(next(strings)).replace("'", '"') if conversion == 's' else maximum[conversion]
               for conversion in conversions]
-    assert len(conversions) == 73 and sum(kind == 's' for kind in conversions) == 3
+    assert 'swap_cancelled=%llu ' in literals and 'c.swapCancelled,' in source
+    assert len(conversions) == 74 and sum(kind == 's' for kind in conversions) == 3
     publish = method(cache, 'void\nsweet_fb_stats_publish(const char *text)')
     handler = method(cache, 'static int sweet_fb_sysctl SYSCTL_HANDLER_ARGS')
     cache_source = tmp / 'bsd/dev/stats-cache-test.c'

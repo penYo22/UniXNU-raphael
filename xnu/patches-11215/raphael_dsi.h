@@ -120,7 +120,7 @@ int raphael_dsi_snapshot(char *text, size_t len);
  */
 int raphael_dsi_set_brightness(uint32_t level);
 
-/* Re-send the last successful level after a display wake transition. */
+/* On wake, prefer the last successful nonzero level over a power-off zero. */
 int raphael_dsi_restore_brightness(void);
 
 #ifdef __cplusplus

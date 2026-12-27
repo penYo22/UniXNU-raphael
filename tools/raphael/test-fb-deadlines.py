@@ -199,6 +199,11 @@ static void sweet_hold_release(SweetSurface **held) {
     for (unsigned i = 0; i < 4; ++i) if (held[i]) ++released;
 }
 #endif
+#ifdef CHECK_CANCELLED
+using IOReturn = int;
+constexpr int kIOReturnSuccess = 0, kIOReturnBusy = -1;
+static void delay_for_interval(unsigned count, uint64_t scale) { clock_now += count * scale; }
+#endif
 struct Queue {
     unsigned fFlushTicks = 2, fence = 0, releases = 0, displayed = 0, calls = 0;
     uint32_t fPendEpoch = 8, fCurEpoch = 0;
@@ -217,7 +222,19 @@ struct Queue {
     uint32_t fShowEpoch = 0;
     uint8_t fEarlyRec[SWEET_FB_SWAP_REC_SIZE] = {}, fShowRec[SWEET_FB_SWAP_REC_SIZE] = {};
     SweetSurface *fShowHold[4] = {};
-    struct { unsigned coalesced = 0; } fSt;
+    struct {
+        unsigned coalesced = 0, swapCancelled = 0, swapWaits = 0, swapWaitTimeouts = 0;
+        uint64_t swapWaitAbs = 0;
+    } fSt;
+#ifdef CHECK_CANCELLED
+    bool fSwapSync = false, fScanout = true, fVsyncAlign = false;
+    uint32_t fCancelID = 0, fCancelEpoch = 0, fCancelledThrough = 0;
+    uint32_t fSwapDone = 8, fSwapScanID = 8, fSwapPrevScan = 7, fSwapDepth = 1, fSwapNewest = 9;
+    void retireUnscanned(uint32_t, uint32_t);
+    bool swapReady(uint32_t);
+    void notePhase(uint64_t) {}
+    IOReturn swapWaitInner(uint32_t);
+#endif
     IOTimerEventSource timer, *fSwapTimer = &timer;
     void zcPoll() {}
     void scanBlitPoll() {}
@@ -248,8 +265,64 @@ static void queue_tick(Queue *fb, unsigned count) {
     // QUEUE_BLOCK
     (void)dirty;
     for (auto *surface : taken) if (surface) ++fb->releases;
+    // CANCEL_BLOCK
 }
+#ifdef CHECK_CANCELLED
+static void wake_tests() {
+    for (bool early : {false, true}) {
+        Queue q;
+        q.fSwapSync = true; q.fPendEpoch = 7; q.fence = 2;
+        put32(q.fPending, 0x50, 9);
+        display_status = 0;
+        unsigned prior = released;
+        if (early) Queue::swapFired(&q, &q.timer); else queue_tick(&q, 2);
+        check(!q.fDirty && !q.fPendHold[0] && q.releases + released - prior == 1 && !q.displayed,
+              "GPU timeout consumes and releases once");
+        check(q.swapWaitInner(9) == kIOReturnBusy && q.fCancelID == 9 && !q.fSt.swapCancelled,
+              "a still-writing GPU must not be retired on timeout");
+        display_status = 1;
+        queue_tick(&q, 4); queue_tick(&q, 6);
+        check(q.swapWaitInner(9) == kIOReturnSuccess && q.fSwapDone == 8 && q.fSwapScanID == 8 &&
+              q.fSt.swapCancelled == 1 && !q.fCancelID && !q.displayed,
+              "idle vsync unblocks the last dropped wake swap without a false latch");
+        q.fSwapNewest = q.fSwapScanID = 10; q.flush = 1;
+        q.retireUnscanned(10, 7);
+        check(q.swapWaitInner(10) == kIOReturnBusy && q.fSt.swapCancelled == 1,
+              "the next normal direct scan must still wait for its latch");
+        q.flush = 0; q.fSwapDone = 10;
+        check(!q.swapWaitInner(10), "next real latch completes normally");
+    }
+    Queue q; q.fSwapSync = true; q.fPendEpoch = 7; q.fSwapScanID = 9; q.fSwapNewest = 11;
+    put32(q.fPending, 0x50, 11);
+    queue_tick(&q, 2); // present stub consumes a refused frame without programming a scan
+    check(q.fCancelID == 11 && !q.swapReady(9) && !q.swapReady(10) && !q.swapReady(11),
+          "do not skip an older live scan or a coalesced record ahead of it");
+    q.fSwapDone = 9; queue_tick(&q, 4);
+    check(q.swapReady(10) && q.swapReady(11) && !q.swapReady(12) && q.fSwapDone == 9,
+          "cancel the gap only after the previous latch");
+    q.retireUnscanned(12, 7); q.fSwapScanID = 13;
+    check(!q.swapReady(13), "cancellation must never satisfy a newer submitted swap");
+    Queue retry; retry.fSwapSync = true; display_status = 0;
+    retry.retireUnscanned(9, 7); retry.fSwapScanID = 10; display_status = 1;
+    retry.retireUnscanned(0, 0);
+    check(!retry.fCancelID && !retry.fSt.swapCancelled && !retry.swapReady(10),
+          "a replacement scan supersedes deferred cancellation");
+    Queue wrap; wrap.fSwapSync = true; wrap.fSwapDone = wrap.fSwapScanID = UINT32_MAX - 1;
+    display_status = -1; wrap.retireUnscanned(1, 7); display_status = 1;
+    check(wrap.swapReady(UINT32_MAX) && wrap.swapReady(1) && !wrap.swapReady(2),
+          "a lost GPU epoch permits cancellation across ID rollover");
+    Queue disabled; disabled.retireUnscanned(9, 7); disabled.fSwapSync = true;
+    disabled.fScanout = false; disabled.retireUnscanned(9, 7);
+    disabled.fScanout = disabled.fLatePresent = true; disabled.retireUnscanned(9, 7);
+    check(!disabled.fCancelledThrough, "immediate, copy and late-present paths unchanged");
+    std::puts("PASS: wake drops, idle retry, GPU holds, no fake latch, direct scan, coalescing and rollover");
+}
+#endif
 static void queue_tests() {
+#ifdef CHECK_CANCELLED
+    wake_tests();
+    released = 0;
+#endif
     Queue q;
     q.fence = 1;
     queue_tick(&q, 1);
@@ -354,6 +427,67 @@ static void timer_tests() {
 '''
 
 
+def brightness_test(repo, tmp):
+    # Exercise the real packet selection, write result and resume cache without MMIO.
+    patches = repo / 'xnu/patches-11215'
+    src = (patches / 'raphael_dsi.c').read_text()
+    levels = src[src.index('static uint32_t rd_last_level'):src.index('static bool\nrd_enter(')]
+    methods = src[src.index('static int\nrd_set_brightness('):src.index('int\nraphael_dsi_snapshot(')]
+    methods = methods.replace('__asm__ volatile ("dsb sy" ::: "memory");', '')
+    test = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include "raphael_dsi.h"
+static bool armed = true, locked, fail;
+static unsigned payload;
+static int rd_last_error;
+static bool rd_check_armed(void) { return armed; }
+static bool rd_enter(void) { if (locked) return false; locked = true; return true; }
+static void rd_leave(void) { assert(locked); locked = false; }
+static int rd_map(void) { return 0; }
+static int rd_wait_idle(void) { return 0; }
+static void rd_collect(void) {}
+static unsigned rd_rd(unsigned reg) {
+    assert(locked);
+    if (reg == RDS_INT_CTRL) return fail ? RDS_INT_ERROR : RDS_INT_CMD_MODE_DMA_DONE;
+    return 0;
+}
+static void rd_wr(unsigned reg, unsigned val) {
+    assert(locked);
+    if (reg == RDS_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL) payload = val;
+}
+static void IODelay(unsigned us) { (void)us; assert(false); }
+// SOURCE
+int main(void) {
+    assert(raphael_dsi_set_brightness(2048) == EINVAL && !rd_writes);
+    assert(!raphael_dsi_set_brightness(0) && !raphael_dsi_restore_brightness());
+    assert(!rd_last_level && !rd_wake_level); /* never invent brightness */
+    for (unsigned level = 2; level <= 2047; level += 5) {
+        uint32_t words[2];
+        assert(!raphael_dsi_set_brightness(level));
+        assert(!raphael_dsi_set_brightness(0) && !rd_last_level && rd_wake_level == level);
+        fail = true;
+        assert(raphael_dsi_set_brightness(1) == EIO && rd_wake_level == level);
+        fail = false;
+        assert(!raphael_dsi_restore_brightness() && rd_last_level == level && !locked);
+        assert(!raphael_dsi_pack_brightness(level, words) && words[1] == payload);
+    }
+    unsigned prior = rd_writes;
+    locked = true; assert(raphael_dsi_restore_brightness() == EBUSY);
+    locked = false; armed = false; assert(raphael_dsi_restore_brightness() == ENOTSUP);
+    assert(prior == rd_writes);
+    puts("PASS: DCS wake restores nonzero levels, respects zero, failed writes, contention and disable");
+}
+'''
+    unit = tmp / 'wake.c'
+    unit.write_text(test.replace('// SOURCE', levels + methods))
+    binary = tmp / 'wake'
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror',
+                    '-I', str(patches), str(unit), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--through", type=int)
@@ -369,6 +503,8 @@ def main():
             status = checker["replay"](replay_args, {"iokit/Kernel/arm/SweetFramebuffer.cpp"}, tmp)
         if status:
             return status
+        if args.through is None or args.through >= 316:
+            brightness_test(repo, tmp)
         source = (tmp / "iokit/Kernel/arm/SweetFramebuffer.cpp").read_text()
         present = source.split("void\nAppleCLCD::present(const uint8_t *rec)\n", 1)[1]
         present = "void\nAppleCLCD::present(const uint8_t *rec)\n" + present.split(
@@ -407,6 +543,15 @@ def main():
                 regs = re.findall(r'^#define SWEET_MDP_CTL(?:0|_FLUSH)\s+.*$', source[:source.index(busy)], re.M)
                 if len(regs) != 2:
                     raise AssertionError('missing CTL register definitions before scanoutBusy')
+                if args.through is None or args.through >= 316:
+                    retire = method(source, 'void\nAppleCLCD::retireUnscanned(')
+                    ready = method(source, 'bool\nAppleCLCD::swapReady(')
+                    wait = method(source, 'IOReturn\nAppleCLCD::swapWaitInner(')
+                    call = 'fb->retireUnscanned(consumedID, consumedEpoch);'
+                    assert vsync.index('sweet_hold_release(taken);') < vsync.index(call) < vsync.index('fb->statsTick(now);')
+                    assert early.index('sweet_hold_release(taken);') < early.index('fb->retireUnscanned(expired, epoch);')
+                    harness = '#include <initializer_list>\n#define CHECK_CANCELLED\n' + harness.replace('// CANCEL_BLOCK', call)
+                    early += '\n' + retire + '\n' + ready + '\n' + wait
                 bodies = (busy + '\n' + early).replace('AppleCLCD', 'Queue').replace('OSObject *', 'void *')
                 harness = '#define CHECK_SCAN_PENDING\n' + harness.replace('// CTL_DEFINES', '\n'.join(regs))
                 harness = harness.replace('// PENDING_METHOD', bodies)

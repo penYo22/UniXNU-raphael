@@ -33,6 +33,7 @@ static unsigned rd_sequence;
 static int rd_last_error;
 static uint32_t rd_version, rd_status, rd_fifo_status, rd_dma_ctrl;
 static uint32_t rd_last_level = 1023;
+static uint32_t rd_wake_level;
 static unsigned rd_writes;
 
 static bool
@@ -143,8 +144,8 @@ rd_wait_idle(void)
  * One DCS 0x51 through the command FIFO. Returns 0 only when the controller
  * reported CMD_MODE_DMA_DONE without DSI_INT_CTRL bit 24 (error).
  */
-int
-raphael_dsi_set_brightness(uint32_t level)
+static int
+rd_set_brightness(uint32_t level, bool restore)
 {
 	uint32_t words[2];
 	uint32_t saved_ctrl;
@@ -153,11 +154,20 @@ raphael_dsi_set_brightness(uint32_t level)
 	if (!rd_check_armed()) {
 		return ENOTSUP;
 	}
-	if (level > RAPHAEL_DSI_LEVEL_MAX || raphael_dsi_pack_brightness(level, words) != 0) {
+	if (level > RAPHAEL_DSI_LEVEL_MAX) {
 		return EINVAL;
 	}
 	if (!rd_enter()) {
 		return EBUSY;
+	}
+	/* Serialize level selection with slider writes. A successful power-off
+	 * zero is a real panel state, not the brightness to replay on wake. */
+	if (restore) {
+		level = rd_last_level == 0 ? rd_wake_level : rd_last_level;
+	}
+	if (raphael_dsi_pack_brightness(level, words) != 0) {
+		rd_leave();
+		return EINVAL;
 	}
 	error = rd_map();
 	if (error == 0) {
@@ -204,7 +214,10 @@ raphael_dsi_set_brightness(uint32_t level)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (error == 0) {
 		rd_wr(RDS_INT_CTRL, RDS_INT_CMD_MODE_DMA_DONE);
-		__atomic_store_n(&rd_last_level, level, __ATOMIC_RELEASE);
+		rd_last_level = level;
+		if (level != 0) {
+			rd_wake_level = level;
+		}
 		rd_writes++;
 		rd_collect();
 	}
@@ -213,12 +226,16 @@ raphael_dsi_set_brightness(uint32_t level)
 	return error;
 }
 
-/* Re-send the last accepted panel level after the display power transition. */
+int
+raphael_dsi_set_brightness(uint32_t level)
+{
+	return rd_set_brightness(level, false);
+}
+
 int
 raphael_dsi_restore_brightness(void)
 {
-	uint32_t level = __atomic_load_n(&rd_last_level, __ATOMIC_ACQUIRE);
-	return raphael_dsi_set_brightness(level);
+	return rd_set_brightness(0, true);
 }
 
 int
@@ -245,8 +262,8 @@ raphael_dsi_snapshot(char *text, size_t len)
 	if (error == 0) {
 		n = snprintf(text, len,
 		    "raphael_dsi v1 mode=snapshot armed=1 seq=%u writes=%u last_level=%u "
-		    "last_error=%d busy=%u base=0x%08x len=0x%x\n",
-		    rd_sequence, rd_writes, rd_last_level, rd_last_error,
+		    "wake_level=%u last_error=%d busy=%u base=0x%08x len=0x%x\n",
+		    rd_sequence, rd_writes, rd_last_level, rd_wake_level, rd_last_error,
 		    (rd_status & RDS_STATUS_CMD_MODE_MDP_BUSY) ? 1u : 0u,
 		    RAPHAEL_DSI_PA, RAPHAEL_DSI_LEN);
 	}

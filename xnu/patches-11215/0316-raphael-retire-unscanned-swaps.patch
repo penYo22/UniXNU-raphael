@@ -1,0 +1,120 @@
+Raphael: make synchronous SwapWait progress after a discarded wake frame
+
+The wake clear can be the last latched frame. A subsequent GPU timeout or
+declined CPU fallback consumes a swap without ever programming the pipe.
+Waiting for its latch then depends on the compositor submitting another
+frame, which may itself require a free slot. Publish a separate cancellation
+watermark after releasing the pending holds, draining GPU work and observing
+the previous scan complete. Never advance fSwapDone or trace a false latch.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -512,3 +512,6 @@
+ 	bool          fSwapSync;
+ 	uint32_t      fSwapNewest, fSwapScanID, fSwapPrevScan, fSwapDone, fCurSwapID;
++	uint32_t      fCancelID, fCancelEpoch; /* display work loop only */
++	uint32_t      fCancelledThrough;       /* published to SwapWait, never a display latch */
++	void          retireUnscanned(uint32_t id, uint32_t epoch);
+ 	uint32_t      fPendFence;       /* 0229: newest GPU fence submitted when the pending swap arrived */
+@@ -547,2 +550,3 @@
+ 		uint64_t swapWaits, swapWaitAbs, swapWaitTimeouts;      /* SwapWait calls that had to wait, their time, those that gave up */
++		uint64_t swapCancelled;     /* cancellation watermarks published, not frames displayed */
+ 		uint64_t gpuHolds, gpuHoldTimeouts;                     /* 0229: pending swaps held for the GPU, held past 50 ms */
+@@ -1092,3 +1096,4 @@
+ 	fVsyncUS = SWEET_FB_VSYNC_US;
+ 	fScanoutQueuedAt = 0;
++	fCancelID = fCancelEpoch = fCancelledThrough = 0;
+ 	{
+@@ -1321,10 +1326,13 @@
+ 	uint8_t *rec = NULL;
+ 	SweetSurface *taken[4] = {};
++	uint32_t consumedID = 0, consumedEpoch = 0;
+ 	const int gate = fb->fDirty && (count % fb->fFlushTicks) == 0 && !fb->scanoutBusy() ?
+ 	    fb->gpuGateOpen(mach_absolute_time()) : 0;
+ 	if (gate != 0) {
++		consumedID = get32(fb->fPending, 0x50);
++		consumedEpoch = fb->fPendEpoch;
+ 		if (gate == 1) {
+ 			rec = fb->fVsyncRec;
+-			fb->fCurEpoch = fb->fPendEpoch;
++			fb->fCurEpoch = consumedEpoch;
+ 			memcpy(rec, fb->fPending, sizeof(fb->fVsyncRec));
+ 		}
+@@ -1360,3 +1368,4 @@
+ 	sweet_hold_release(taken);      /* copied: CA may render into them again */
++	fb->retireUnscanned(consumedID, consumedEpoch);
+ 	fb->statsTick(now);
+ 	fb->hudTick(now);
+@@ -1466,9 +1475,12 @@
+ 			if (gate == 2) {
+ 				/* 0279: drop it rather than show a half-drawn frame; the panel keeps the last complete one. */
++				const uint32_t expired = get32(fb->fPending, 0x50);
++				const uint32_t epoch = fb->fPendEpoch;
+ 				fb->fDirty = false;
+ 				memcpy(taken, fb->fPendHold, sizeof(taken));
+ 				bzero(fb->fPendHold, sizeof(fb->fPendHold));
+ 				IOLockUnlock(fb->fLock);
+ 				sweet_hold_release(taken);
++				fb->retireUnscanned(expired, epoch);
+ 				return;
+ 			}
+@@ -1608,2 +1620,3 @@
+ 	    "swapsync=%d swap_waits=%llu swap_wait_us=%u.%02u swap_wait_timeouts=%llu replace_waits=%llu replace_timeouts=%llu "
++	    "swap_cancelled=%llu "
+ 	    "gpu_holds=%llu gpu_hold_timeouts=%llu gpu_drops=%llu empty_swaps=%llu empty_kept=%llu "
+@@ -1621,2 +1634,3 @@
+ 	    fSwapSync ? 1 : 0, c.swapWaits, SW_F2(swAvg), c.swapWaitTimeouts, c.replaceWaits, c.replaceTimeouts,
++	    c.swapCancelled,
+ 	    c.gpuHolds, c.gpuHoldTimeouts, c.gpuDrops, c.emptySwaps, c.emptyKept,
+@@ -2476,4 +2490,5 @@
+ 		__atomic_store_n(&fSwapDone, scanned, __ATOMIC_RELEASE);
+ 		if (fScanout) {
++			__atomic_store_n(&fCancelledThrough, 0u, __ATOMIC_RELEASE);
+ 			fSt.scLatched++;        /* 0277: a direct-scan flush was seen to clear */
+ 		}
+@@ -2488,2 +2503,31 @@
++/* Called after the consumed record's holds have been released. Both callbacks
++ * run on the same work loop. With no late-present slot, any earlier unscanned
++ * record has been superseded. An idle vsync retries even without a new swap. */
++void
++AppleCLCD::retireUnscanned(uint32_t id, uint32_t epoch)
++{
++	if (!fSwapSync || !fScanout || fLatePresent || !sweet_board_raphael()) {
++		return;
++	}
++	const uint32_t scan = __atomic_load_n(&fSwapScanID, __ATOMIC_ACQUIRE);
++	if (id != 0 && (int32_t)(id - scan) > 0) {
++		fCancelID = id;
++		fCancelEpoch = epoch;
++	}
++	if (fCancelID == 0 || (int32_t)(fCancelID - scan) <= 0) {
++		fCancelID = 0; /* a newer real scan will cover the gap */
++		return;
++	}
++	/* No older pending scan may be bypassed. Zero means GPU busy or lock
++	 * contention; a lost epoch cannot write this discarded record again. */
++	if (__atomic_load_n(&fSwapDone, __ATOMIC_ACQUIRE) != scan ||
++	    sweet_gpu_display_status(0, fCancelEpoch) == 0) {
++		return;
++	}
++	__atomic_store_n(&fCancelledThrough, fCancelID, __ATOMIC_RELEASE);
++	fSt.swapCancelled++;
++	fCancelID = 0;
++}
++
+ /*
+  * selector 6, IOMobileFramebufferSwapWait(swap id) (0216). 0 = the swap is complete: its frame was latched by the MDP and
+@@ -2503,8 +2547,13 @@
+ bool
+ AppleCLCD::swapReady(uint32_t id)
+ {
+ 	uint32_t done = __atomic_load_n(&fSwapDone, __ATOMIC_ACQUIRE);
+ 	if ((int32_t)(done - id) >= 0) {
+ 		return true;
+ 	}
++	const uint32_t cancelled = __atomic_load_n(&fCancelledThrough, __ATOMIC_ACQUIRE);
++	if (cancelled != 0 && (int32_t)(cancelled - id) >= 0 &&
++	    (int32_t)(id - __atomic_load_n(&fSwapScanID, __ATOMIC_ACQUIRE)) > 0) {
++		return true;
++	}
+ 	if (fSwapDepth >= 2) {
