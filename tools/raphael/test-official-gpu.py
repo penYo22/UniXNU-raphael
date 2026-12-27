@@ -283,7 +283,9 @@ def stats_test(tmp, source, cache, compiler, sanitize):
     values = [repr(next(strings)).replace("'", '"') if conversion == 's' else maximum[conversion]
               for conversion in conversions]
     assert 'swap_cancelled=%llu ' in literals and 'c.swapCancelled,' in source
-    assert len(conversions) == 74 and sum(kind == 's' for kind in conversions) == 3
+    assert 'gpu_late_holds=%llu gpu_slow_ready=%llu scan_guard_timeouts=%llu ' in literals
+    assert 'c.gpuLateHolds, c.gpuSlowReady, c.scGuardTimeouts,' in source
+    assert len(conversions) == 77 and sum(kind == 's' for kind in conversions) == 3
     publish = method(cache, 'void\nsweet_fb_stats_publish(const char *text)')
     handler = method(cache, 'static int sweet_fb_sysctl SYSCTL_HANDLER_ARGS')
     cache_source = tmp / 'bsd/dev/stats-cache-test.c'
@@ -483,13 +485,19 @@ int main(void) {
     gate = tmp / 'gate.cpp'
     gate.write_text(r'''
 #include <cstdint>
+#include <cstdlib>
 extern "C" void sweet_gpu_display_wait(uint32_t);
 extern "C" bool sweet_gpu_fence_passed(uint32_t);
+static int sweet_gpu_display_status(uint32_t, uint32_t) { std::abort(); }
+static uint32_t sweet_gpu_display_epoch() { std::abort(); }
 constexpr uint64_t NSEC_PER_MSEC=1000000;
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *out) { *out=n; }
 struct AppleCLCD {
     uint32_t fPendFence; uint64_t fPendAbs; bool fScanout, fPendHinted;
-    struct { unsigned gpuHoldTimeouts, gpuDrops, gpuHolds; } fSt;
+    struct { unsigned gpuHoldTimeouts, gpuDrops, gpuHolds, gpuLateHolds, gpuSlowReady; } fSt;
+    uint32_t fPendEpoch = 0;
+    void *fPendHold[4] = {};
+    bool syncScanout() const { return false; } // legacy governor fixture; sync path in test-fb-deadlines
     int gpuGateOpen(uint64_t);
 };
 extern "C" int gate(unsigned fence, unsigned us, bool scanout, bool fresh) {

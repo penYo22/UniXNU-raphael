@@ -204,6 +204,22 @@ using IOReturn = int;
 constexpr int kIOReturnSuccess = 0, kIOReturnBusy = -1;
 static void delay_for_interval(unsigned count, uint64_t scale) { clock_now += count * scale; }
 #endif
+#ifdef CHECK_SYNC_SCANOUT
+constexpr uint64_t NSEC_PER_MSEC = 1000000;
+static uint32_t gpu_epoch = 7, hints, unpins, *bounce_flush;
+static uint32_t sweet_gpu_display_epoch() { return gpu_epoch; }
+static void sweet_gpu_display_wait(uint32_t fence) { check(fence != 0, "hint needs a fence"); ++hints; }
+static void IODelay(unsigned us) {
+    check(us == 20, "only the existing latch confirmation may spin");
+    clock_now += us * NSEC_PER_USEC;
+    if (bounce_flush) { *bounce_flush = 1; bounce_flush = nullptr; }
+}
+struct sweet_fb_trace_rec { uint64_t done, latch; };
+static sweet_fb_trace_rec *sweet_fb_trace_of(uint32_t) { return nullptr; }
+static void sweet_hold(SweetSurface *s, bool on) {
+    check(s && !on, "zcPoll only unpins prior surface references"); ++unpins;
+}
+#endif
 struct Queue {
     unsigned fFlushTicks = 2, fence = 0, releases = 0, displayed = 0, calls = 0;
     uint32_t fPendEpoch = 8, fCurEpoch = 0;
@@ -218,12 +234,14 @@ struct Queue {
     bool scanoutBusy();
     bool fPowerOff = false, fScanBlitSource = false, fScanBlitExpired = false;
     bool fLatePresent = false, fShowValid = false, fEmptyBlackArmed = true;
-    uint64_t fPendAbs = 0;
+    uint64_t fPendAbs = clock_now;
     uint32_t fShowEpoch = 0;
     uint8_t fEarlyRec[SWEET_FB_SWAP_REC_SIZE] = {}, fShowRec[SWEET_FB_SWAP_REC_SIZE] = {};
     SweetSurface *fShowHold[4] = {};
     struct {
         unsigned coalesced = 0, swapCancelled = 0, swapWaits = 0, swapWaitTimeouts = 0;
+        unsigned gpuHolds = 0, gpuHoldTimeouts = 0, gpuDrops = 0, gpuLateHolds = 0, gpuSlowReady = 0;
+        unsigned scLatched = 0, scGuardTimeouts = 0;
         uint64_t swapWaitAbs = 0;
     } fSt;
 #ifdef CHECK_CANCELLED
@@ -236,9 +254,23 @@ struct Queue {
     IOReturn swapWaitInner(uint32_t);
 #endif
     IOTimerEventSource timer, *fSwapTimer = &timer;
+#ifdef CHECK_SYNC_SCANOUT
+    uint64_t fGuardAbs = 0, fLatchSeenAbs = 0;
+    uint32_t fPendFence = 12, fZcCount = 0;
+    SweetSurface *fZcHeld[4] = {};
+    bool fPendHinted = false, fLatchConfirm = false, fZcFront = false, clearOnWatch = false;
+    bool sweet_gpu_fence_passed(uint32_t id) { ++calls; return !id || !fence; }
+    bool syncScanout() const;
+    bool latchedNow();
+    void zcPoll(bool force = false);
+#else
     void zcPoll() {}
+#endif
     void scanBlitPoll() {}
     void latchWatch() {
+#ifdef CHECK_SYNC_SCANOUT
+        if (clearOnWatch) flush = 0;
+#endif
         fWatching = (flush & fLastFlush) != 0;
         if (fWatching) fSwapTimer->setTimeoutUS(150);
     }
@@ -250,11 +282,15 @@ struct Queue {
     int fLock = 0;
     uint8_t fPending[SWEET_FB_SWAP_REC_SIZE] = {7}, fVsyncRec[SWEET_FB_SWAP_REC_SIZE] = {};
     SweetSurface *fPendHold[4] = {&surfaces[0]};
+#ifdef CHECK_SYNC_SCANOUT
+    int gpuGateOpen(uint64_t);
+#else
     int gpuGateOpen(uint64_t) {
         ++calls;
         if (fence == 2) { fence = 0; return 2; } // gpuGateOpen clears an expired fence
         return fence == 0 ? 1 : 0;
     }
+#endif
     void present(uint8_t *record) { displayed = record[0]; }
 };
 static void IOLockUnlock(int) {}
@@ -262,6 +298,7 @@ static void IOLockUnlock(int) {}
 [[maybe_unused]] static void *IOMallocData(size_t n) { return std::malloc(n); }
 [[maybe_unused]] static void IOFreeData(void *p, size_t) { std::free(p); }
 static void queue_tick(Queue *fb, unsigned count) {
+    // BEFORE_LOCK
     // QUEUE_BLOCK
     (void)dirty;
     for (auto *surface : taken) if (surface) ++fb->releases;
@@ -275,6 +312,7 @@ static void wake_tests() {
         put32(q.fPending, 0x50, 9);
         display_status = 0;
         unsigned prior = released;
+        clock_now += 500000001;
         if (early) Queue::swapFired(&q, &q.timer); else queue_tick(&q, 2);
         check(!q.fDirty && !q.fPendHold[0] && q.releases + released - prior == 1 && !q.displayed,
               "GPU timeout consumes and releases once");
@@ -318,9 +356,13 @@ static void wake_tests() {
     std::puts("PASS: wake drops, idle retry, GPU holds, no fake latch, direct scan, coalescing and rollover");
 }
 #endif
+// SYNC_TESTS
 static void queue_tests() {
 #ifdef CHECK_CANCELLED
     wake_tests();
+#ifdef CHECK_SYNC_SCANOUT
+    sync_tests();
+#endif
     released = 0;
 #endif
     Queue q;
@@ -330,6 +372,7 @@ static void queue_tests() {
     queue_tick(&q, 2);
     check(q.fDirty && q.releases == 0 && q.displayed == 0, "keep a frame still drawing");
     q.fence = 2;
+    clock_now += 50000001;
     queue_tick(&q, 4);
     queue_tick(&q, 6);
     check(!q.fDirty && !q.fPendHold[0] && q.releases == 1 && !q.displayed,
@@ -384,6 +427,92 @@ static void queue_tests() {
     std::puts("PASS: pending scan, newest swap, final idle frame, bounded fallback and timer failure");
 #endif
     std::puts("PASS: vsync expires a swap once, never redisplays it, and presents its successor");
+}
+'''
+
+SYNC_TESTS = r'''
+static void sync_tests() {
+    for (bool early : {false, true}) {
+        auto take = [early](Queue &q) {
+            if (early) Queue::swapFired(&q, &q.timer); else queue_tick(&q, 2);
+        };
+        Queue slow;
+        slow.fSwapSync = true; slow.fPendEpoch = 7; slow.fence = 1;
+        unsigned prior = released, votes = hints;
+        for (unsigned age : {1000, 50001, 125000, 500000}) {
+            clock_now = slow.fPendAbs + age * NSEC_PER_USEC;
+            take(slow);
+            check(slow.fDirty && slow.fPendHold[0] == &surfaces[0] && !slow.displayed &&
+                  !slow.fSt.gpuDrops && slow.fPendFence == 12, "slow frame stays pinned through 500 ms");
+        }
+        slow.fence = 0; take(slow); take(slow);
+        check(slow.displayed == 7 && !slow.fDirty && !slow.fPendHold[0] && slow.fSt.gpuSlowReady == 1 &&
+              hints == votes + 1 && released - prior + slow.releases == 1, "slow frame opens once with one PM hint");
+
+        Queue late;
+        late.fSwapSync = true; late.fPendEpoch = 7; display_status = 0;
+        late.fPendHold[3] = late.fPendHold[0]; late.fPendHold[0] = nullptr;
+        prior = released; votes = hints;
+        clock_now += 2000000;
+        take(late);
+        check(late.fDirty && late.fPendHold[3] && !late.displayed && late.fSt.gpuLateHolds == 1 &&
+              (!early || late.timer.deadline == clock_now + 250000), "late work retries without consuming a layer");
+        display_status = 1; clock_now += 250000; take(late); take(late);
+        check(late.displayed == 7 && !late.fDirty && !late.fSt.gpuDrops && !late.fSt.gpuSlowReady &&
+              hints == votes && released - prior + late.releases == 1, "late work drains once, no stale PM vote");
+
+        Queue busy;
+        busy.fSwapSync = true; busy.fPendEpoch = 7; display_status = 0;
+        put32(busy.fPending, 0x50, 9);
+        clock_now += 50000000; take(busy);
+        check(busy.fDirty && busy.fSt.gpuLateHolds == 1, "late work has the original 50 ms window");
+        ++clock_now; take(busy);
+        check(!busy.fDirty && !busy.displayed && busy.fSt.gpuHoldTimeouts == 1 && busy.fSt.gpuDrops == 1 &&
+              busy.fCancelID == 9 && !busy.swapReady(9), "unrelated load never extends the deadline or fakes a latch");
+        display_status = 1; queue_tick(&busy, 4);
+        check(busy.swapReady(9) && busy.fSwapDone == 8, "0316 idle retirement still releases the cancelled ID");
+
+        for (unsigned pending : {0, 1}) {
+            Queue reset;
+            reset.fSwapSync = true; reset.fPendEpoch = 7; reset.fence = pending;
+            gpu_epoch = 8; display_status = -1; take(reset);
+            check(!reset.fDirty && !reset.displayed && reset.fSt.gpuDrops == 1 && !reset.fSt.gpuHoldTimeouts,
+                  "epoch loss is a drop, not a timeout or a successful present");
+            gpu_epoch = 7; display_status = 1;
+        }
+        Queue scan;
+        scan.fSwapSync = scan.fLatchConfirm = scan.fZcFront = true;
+        scan.fPendEpoch = 7; scan.fSwapScanID = 9; scan.fSwapNewest = 10;
+        scan.fScanoutQueuedAt = clock_now;
+        scan.fZcCount = 3; scan.fZcHeld[0] = scan.fZcHeld[2] = &surfaces[0]; scan.fZcHeld[1] = &surfaces[1];
+        scan.fGuardAbs = 500000;
+        unpins = 0; bounce_flush = &scan.flush; scan.clearOnWatch = true;
+        take(scan); // first sample clear, second busy, watcher may already read clear again
+        check(scan.fDirty && !scan.calls && scan.fScanoutQueuedAt && !scan.swapReady(9) && !unpins &&
+              (!early || scan.timer.deadline > clock_now), "one clear cannot bypass a failed confirmation");
+        scan.flush = 0; take(scan);
+        check(scan.fDirty && !scan.calls && scan.fLatchSeenAbs && !unpins, "release guard precedes the next take");
+        clock_now += scan.fGuardAbs; take(scan); take(scan);
+        check(!scan.fDirty && scan.displayed == 7 && scan.fSwapDone == 9 && !scan.fScanoutQueuedAt &&
+              scan.fSt.scLatched == 1 && scan.fZcCount == 1 && scan.fZcHeld[0] == &surfaces[0] && unpins == 2,
+              "A/B/A keeps one live reference to A and latches exactly once");
+    }
+    Queue stuck;
+    stuck.fSwapSync = true; stuck.fSwapScanID = 9; stuck.flush = 1;
+    stuck.fScanoutQueuedAt = clock_now; clock_now += 33333999;
+    check(stuck.scanoutBusy(), "two refresh intervals protect a queued scan");
+    ++clock_now;
+    check(!stuck.scanoutBusy() && !stuck.scanoutBusy() && stuck.fSt.scGuardTimeouts == 1 && !stuck.swapReady(9),
+          "stalled-pipe escape does not confirm a latch");
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        Queue other;
+        other.fSwapSync = mode != 0; other.fSwapDepth = mode == 1 ? 2 : 1;
+        other.fLatePresent = mode == 2; other.fEarly = mode != 3; other.fScanout = mode != 4;
+        if (mode == 5) other.fPendHold[0] = nullptr;
+        other.fence = 1;
+        check(other.gpuGateOpen(other.fPendAbs + 50000001) == 2, "legacy modes and empty wake keep their old cap");
+    }
+    std::puts("PASS: 0317 slow/late gates, original deadlines, epoch loss, double sample, guard, A/B/A and rollback");
 }
 '''
 
@@ -552,6 +681,14 @@ def main():
                     assert early.index('sweet_hold_release(taken);') < early.index('fb->retireUnscanned(expired, epoch);')
                     harness = '#include <initializer_list>\n#define CHECK_CANCELLED\n' + harness.replace('// CANCEL_BLOCK', call)
                     early += '\n' + retire + '\n' + ready + '\n' + wait
+                if args.through is None or args.through >= 317:
+                    before = method(vsync, 'if (!fb->fPowerOff && fb->fScanoutQueuedAt && fb->syncScanout())')
+                    assert vsync.index(before) < vsync.index('IOLockLock(fb->fLock);')
+                    harness = '#define CHECK_SYNC_SCANOUT\n' + harness.replace('// BEFORE_LOCK', before)
+                    harness = harness.replace('// SYNC_TESTS', SYNC_TESTS)
+                    for sig in ('bool\nAppleCLCD::syncScanout(void) const', 'int\nAppleCLCD::gpuGateOpen(',
+                                'bool\nAppleCLCD::latchedNow(void)', 'void\nAppleCLCD::zcPoll('):
+                        early += '\n' + method(source, sig)
                 bodies = (busy + '\n' + early).replace('AppleCLCD', 'Queue').replace('OSObject *', 'void *')
                 harness = '#define CHECK_SCAN_PENDING\n' + harness.replace('// CTL_DEFINES', '\n'.join(regs))
                 harness = harness.replace('// PENDING_METHOD', bodies)

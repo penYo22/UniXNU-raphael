@@ -1,0 +1,143 @@
+Raphael: serialize depth-one scanout and keep slow GPU frames pending
+
+Adapt UniXNU/GopFramebuffer 3d845693f56ad0b9a164d909009da72368f1c2d0
+(wait for the previous CTL_FLUSH before replacing a frame) and Bergamota
+38b86e731798ca05273d17cb885767aa69772401, XNU 11215 patches 1026/1028
+(slow frame budget and nonblocking early take). Sweet has one display
+work loop, no hardware frame counter and no Crimson submit serials.
+GopFramebuffer 0e2a917ec06deb7ae62241a341ad82359b5e84ab also protects
+reused pages against out-of-order retirement. Sweet already owns a hold
+per scan on a serial work loop; test A/B/A reuse without introducing a
+second page-return queue. Retain the existing 0316 wake behavior.
+
+Only the original fence gets the longer budget. Later global work may be
+unrelated; retry it within the original 50 ms window. Neither timeout
+authorizes reading the frame. Keep the final checks around cache sync,
+the 0316 cancellation path and the 0312 stalled-pipe escape.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -520,3 +520,4 @@
+ 	bool          fPendHinted;      /* at most one governor hint per pending swap, under fLock */
++	bool          syncScanout(void) const;
+-	int           gpuGateOpen(uint64_t now);   /* 0279: 1 open, 0 still drawing, 2 GPU never finished */
++	int           gpuGateOpen(uint64_t now);   /* 1 open, 0 retry, 2 expired or reset */
+ 	uint32_t      fSwapDepth;       /* sweetfb_swapdepth: 1 = SwapWait(N) waits until N latched, 2 (default) = until N-1 latched */
+@@ -551,3 +552,4 @@
+ 		uint64_t swapCancelled;     /* cancellation watermarks published, not frames displayed */
+-		uint64_t gpuHolds, gpuHoldTimeouts;                     /* 0229: pending swaps held for the GPU, held past 50 ms */
++		uint64_t gpuHolds, gpuHoldTimeouts;                     /* GPU wait polls and expired swaps */
++		uint64_t gpuLateHolds, gpuSlowReady, scGuardTimeouts;   /* late polls, slow gate opens, stuck pipe escapes */
+ 		uint64_t gpuDrops;                                      /* 0279: frames dropped because the GPU never finished them */
+@@ -1289,4 +1291,8 @@
+ 		fb->fLastStamp = stamp;
+ 	}
++	/* Retire the previous scan before admitting a replacement, outside fLock. */
++	if (!fb->fPowerOff && fb->fScanoutQueuedAt && fb->syncScanout()) {
++		fb->zcPoll();
++	}
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+@@ -1381,13 +1387,38 @@
+-/*
+- * 0229: the pending swap is taken only once the GPU work submitted before it has completed (it may be drawing that very
+- * framebuffer), or after 50 ms (a stuck GPU must not stop the display). Called with fLock held.
+- */
++bool
++AppleCLCD::syncScanout(void) const
++{
++	return fEarly && fScanout && fSwapSync && fSwapDepth == 1 && !fLatePresent && sweet_board_raphael();
++}
++
++/* Both consumers hold fLock. Never sleep here or restart the deadline on a retry. */
+ int
+ AppleCLCD::gpuGateOpen(uint64_t now)
+ {
+-	if (sweet_gpu_fence_passed(fPendFence)) {
++	const bool sync = syncScanout() && (fPendHold[0] || fPendHold[1] || fPendHold[2] || fPendHold[3]);
++	const bool passed = sweet_gpu_fence_passed(fPendFence);
++	if (!sync && passed) {
+ 		return 1;
+ 	}
+ 	uint64_t cap;
+ 	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &cap);
++	if (sync) {
++		/* Zero asks for the latest draw under the GPU try-lock, not just the
++		 * SwapEnd snapshot. Keep the slot and all its holds on contention. */
++		const int status = passed ? sweet_gpu_display_status(0, fPendEpoch) :
++		    (sweet_gpu_display_epoch() == fPendEpoch ? 0 : -1);
++		if (status < 0) {
++			fSt.gpuDrops++;
++			return 2; /* a lost epoch cannot complete this frame */
++		}
++		if (status == 1) {
++			if (now - fPendAbs > cap) {
++				fSt.gpuSlowReady++;
++			}
++			return 1;
++		}
++		if (!passed) {
++			/* Never extend the budget for unrelated work submitted after SwapEnd. */
++			nanoseconds_to_absolutetime(500 * NSEC_PER_MSEC, &cap);
++		}
++	}
+ 	if (now - fPendAbs > cap) {
+@@ -1403,4 +1434,6 @@
+ 	}
+ 	/* Skip waits shorter than 1 ms. Only the PM thread changes GPU frequency. */
+-	if (fScanout && !fPendHinted) {
++	if (passed) {
++		fSt.gpuLateHolds++;
++	} else if (fScanout && !fPendHinted) {
+ 		uint64_t hintDelay;
+@@ -1432,5 +1465,8 @@
+ 	fb->latchWatch();       /* 0217: while a frame is queued this timer comes back every 500 us */
+-	if (fb->fWatching && fb->scanoutBusy()) {
+-		return;     /* latchWatch armed the next check; leave fPendHold intact */
++	if ((fb->fWatching || fb->syncScanout()) && fb->scanoutBusy()) {
++		if (!fb->fWatching) {
++			fb->fSwapTimer->setTimeoutUS(300); /* single clear, not yet confirmed by zcPoll */
++		}
++		return;
+ 	}
+ 	IOLockLock(fb->fLock);
+@@ -1621,3 +1657,4 @@
+ 	    "swap_cancelled=%llu "
++	    "gpu_late_holds=%llu gpu_slow_ready=%llu scan_guard_timeouts=%llu "
+ 	    "gpu_holds=%llu gpu_hold_timeouts=%llu gpu_drops=%llu empty_swaps=%llu empty_kept=%llu "
+ 	    "scancopy=%d scan_copies=%llu scan_copy_us=%u.%02u scan_copy_us_max=%llu scan_gpu=%d scan_gpu_copies=%llu scan_gpu_fallbacks=%llu "
+@@ -1635,3 +1672,4 @@
+ 	    c.swapCancelled,
++	    c.gpuLateHolds, c.gpuSlowReady, c.scGuardTimeouts,
+ 	    c.gpuHolds, c.gpuHoldTimeouts, c.gpuDrops, c.emptySwaps, c.emptyKept,
+ 	    fScanCopy && !fScanFailed ? 1 : 0, c.scanCopies, SW_F2(scAvg), sweet_abs_us(c.scanCopyMaxAbs),
+@@ -1645,3 +1683,3 @@
+ 	 * does not fit a single UDP datagram on the USB log link and gets split. gpu_holds/hold_to
+-	 * count frames the scan-out gate held for the GPU fence (50 ms cap): a high count is the
++	 * count GPU wait polls and expired swaps: a high count is the
+ 	 * compositor waiting for its own GPU work, which is what a low frames-per-second with a
+@@ -2392,9 +2430,15 @@
+ 	}
++	/* A single clear is not a latch. zcPoll owns normal completion, including
++	 * the second register sample and any configured release guard. */
++	const bool sync = syncScanout();
+ 	volatile uint32_t *flush = (volatile uint32_t *)(fMdp + SWEET_MDP_CTL0 + SWEET_MDP_CTL_FLUSH);
+-	if ((*flush & fLastFlush) != 0) {
++	if (sync || (*flush & fLastFlush) != 0) {
+ 		uint64_t cap;
+ 		nanoseconds_to_absolutetime(2ull * fVsyncUS * NSEC_PER_USEC, &cap);
+-		if (mach_absolute_time() - fScanoutQueuedAt < cap) {
++		if (mach_absolute_time() - fScanoutQueuedAt < cap + (sync ? fGuardAbs : 0)) {
+ 			return true;
+ 		}
++		if (sync) {
++			fSt.scGuardTimeouts++; /* 0312 escape, never publish a false completion */
++		}
+ 	}
+@@ -2486,3 +2530,6 @@
+ 	fZcCount = newest != NULL ? 1 : 0;
++	if (syncScanout()) {
++		fScanoutQueuedAt = 0;
++	}
+ 	/* 0216: only now (latched, older surfaces handed back) is the swap complete for SwapWait */
+ 	uint32_t scanned = __atomic_load_n(&fSwapScanID, __ATOMIC_ACQUIRE);
