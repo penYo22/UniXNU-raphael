@@ -339,6 +339,19 @@ int main() {
     subprocess.run([str(binary)], check=True, timeout=30)
 
 
+def cpu_steering_test(tmp, cpu, compiler, flags):
+    state = cpu[cpu.index('#define CPUFREQ_ENABLE '):cpu.index('static inline uint32_t\ncf_rd(')]
+    funcs = [method(cpu, sig) for sig in ('static void\ncf_amp_setup(', 'static void\ncf_thread(',
+             'static int\ncf_percent_arg(', 'void\nsweet_cpufreq_max(', 'void\nsweet_input_boost(')]
+    (tmp / 'sweet-cpu-state.inc').write_text(state)
+    (tmp / 'sweet-cpu.inc').write_text('\n'.join(funcs))
+    src = Path(__file__).with_name('test-raphael-steering.c')
+    binary = tmp / 'steering'
+    subprocess.run([compiler, '-x', 'c', '-std=gnu11', *flags[1:], '-Wno-missing-field-initializers',
+                    '-I' + str(tmp), str(src), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
+
+
 def display_wait_test(tmp, fb, gpu, compiler, flags):
     # Replay actual C governor code and link the display gate from C++.
     code = r'''
@@ -357,12 +370,18 @@ static uint64_t a630_input_until, gov_win_ns, gov_win_busy_ns, gov_busy_pct, gov
 static struct { uint32_t submissions, seqno; } a630_dev;
 static struct board { bool a640; } board, *gb=&board;
 static unsigned wakes, changes, completed;
-static int knob;
+static int knob, burst_knob = -1;
 static void PE_parse_boot_argn(const char *name, int *out, unsigned size) {
+    if(!__builtin_strcmp(name,"sweetgpuburst")) {
+        assert(size==sizeof(int));
+        if(burst_knob != -1) *out=burst_knob;
+        return;
+    }
     assert(!__builtin_strcmp(name,"sweetgpuwait") && size==sizeof(int));
     if(knob != -1) *out=knob;
 }
-static uint64_t mach_absolute_time(void) { return 50000000; }
+static uint64_t now=50000000;
+static uint64_t mach_absolute_time(void) { return now; }
 static void nanoseconds_to_absolutetime(uint64_t ns,uint64_t *out) { *out=ns; }
 static uint64_t gpu_busy_collect(void) { assert(false); return 0; }
 static bool sweet_gpu_fence_done(uint32_t fence) { return (int32_t)(completed-fence)>=0; }
@@ -374,7 +393,9 @@ static bool gpu_set_level(unsigned level) {
 }
 // DECLARATIONS
 static unsigned configure(bool raphael, int gov, int mode, int setting) {
-    a640_display_level=0; gb->a640=raphael; a630_gov=gov; knob=setting;
+    a640_display_level=a640_burst_level=0;
+    a640_burst_last=a640_burst_until=0;
+    gb->a640=raphael; a630_gov=gov; knob=setting;
     // INIT
     return a640_display_level;
 }
@@ -414,12 +435,47 @@ int main(void) {
     assert(a630_level==4 && a630_input_votes==1 && a640_display_votes==2);
     sweet_gpu_display_wait(8); a630_gov=0;
     assert(!gpu_interactive_tick(5));
+
+    wakes=changes=0; a630_level=1; a630_input_until=0;
+    configure(false,1,8,-1); a640_burst_submit();
+    configure(true,1,7,-1); a640_burst_submit();
+    configure(true,0,8,-1); a640_burst_submit();
+    burst_knob=0; configure(true,1,8,-1); a640_burst_submit();
+    burst_knob=-1; a630_boost_level=0; configure(true,1,8,-1); a640_burst_submit();
+    assert(!wakes && !a640_burst_level);
+    a630_boost_level=3; configure(true,1,8,0);
+    a630_dev.seqno=completed=10;
+    a640_burst_submit();
+    assert(wakes==1 && a640_burst_level==3 && !gpu_interactive_tick(now) && !changes);
+    uint64_t deadline=now+50*NSEC_PER_MSEC;
+    assert(a640_burst_until==deadline);
+    ++a630_dev.seqno;
+    now+=NSEC_PER_MSEC; a640_burst_submit();
+    assert(wakes==1 && a640_burst_until==deadline && !changes);
+    assert(gpu_interactive_tick(now)==3 && a630_level==3 && a640_burst_votes==1);
+    assert(gpu_interactive_tick(deadline-1)==3 && changes==1);
+    assert(!gpu_interactive_tick(deadline));
+    a630_level=1; now+=100*NSEC_PER_MSEC-1; a640_burst_submit();
+    assert(wakes==1 && !gpu_interactive_tick(now));
+    now+=100*NSEC_PER_MSEC; a640_burst_submit();
+    assert(wakes==2);
+    a630_awake=0; assert(!gpu_interactive_tick(now));
+    a630_awake=1; a630_input_until=now+1;
+    assert(gpu_interactive_tick(now)==3 && a630_level==4 && a640_burst_votes==1);
+    now+=100*NSEC_PER_MSEC; a640_burst_submit();
+    assert(wakes==2); /* already above the floor */
+    a630_level=1; a630_level_max=2; configure(true,1,8,-1); a640_burst_submit();
+    assert(a640_burst_level==2 && gpu_interactive_tick(now)==2 && a630_level==2);
+    a630_gov=0; a630_level=1; now+=NSEC_PER_MSEC;
+    assert(!gpu_interactive_tick(now) && a630_level==1);
 }
 '''
-    decl = '\n'.join(line for line in gpu.splitlines() if line.startswith('static uint32_t a640_display_'))
+    decl = '\n'.join(line for line in gpu.splitlines() if line.startswith((
+        'static uint32_t a640_display_', 'static uint32_t a640_burst_', 'static uint64_t a640_burst_')))
     init = method(gpu, 'if (gb->a640 && a630_gov && mode == 8)')
     funcs = '\n'.join(method(gpu, sig) for sig in (
-        'void\nsweet_gpu_display_wait(uint32_t fence)', 'static unsigned\ngpu_input_floor(uint64_t now)',
+        'static void\na640_burst_submit(void)', 'void\nsweet_gpu_display_wait(uint32_t fence)',
+        'static unsigned\ngpu_input_floor(uint64_t now)',
         'static unsigned\ngpu_interactive_tick(uint64_t now)', 'static void\ngpu_gov_tick(uint64_t dt, unsigned display_floor)'))
     src = tmp / 'wait.c'
     src.write_text(code.replace('// DECLARATIONS', decl).replace('// INIT', init).replace('// FUNCTIONS', funcs))
@@ -445,7 +501,7 @@ extern "C" int gate(unsigned fence, unsigned us, bool scanout, bool fresh) {
     subprocess.run([compiler, '-x', 'c', '-std=gnu11', *flags[1:], '-c', str(src), '-o', str(obj)], check=True)
     subprocess.run([compiler, *flags, str(gate), str(obj), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=10)
-    print('PASS A640 display demand, PM fence recheck, coalescing, caps, sleep, rollback and downclock')
+    print('PASS A640 post-idle burst, display demand, PM fence recheck, coalescing, caps, sleep, rollback and downclock')
 
 
 def build_copy_replay(upstream, tmp):
@@ -489,7 +545,10 @@ def native_bo_test(tmp, cpp, gpu, fb, compiler, flags, repo, upstream):
     (tmp / 'sweet-scan.inc').write_text(method(fb, 'bool\nAppleCLCD::scanoutPresent(') + '\n' +
                                         method(fb, 'void\nAppleCLCD::scanBlitPoll(') + '\n' +
                                         method(fb, 'bool\nAppleCLCD::scanCopyPresent('))
-    assert 'native_reclaim_init();' in method(cpp, 'extern "C" void\nSweetAdrenoPublish(')
+    publish = method(cpp, 'extern "C" void\nSweetAdrenoPublish(')
+    assert 'native_reclaim_init();' in publish
+    pace = publish[publish.index('int paced = 1;'):publish.index('svc->setProperty("SweetGPUChipID"')]
+    code.append('static void configurePacing(uint64_t chip) {\n' + pace + '\n}')
     for fn in ('static bool\nnative_ticket_done(', 'static void\nnative_schedule_reclaim(',
                'static void\nnative_append_reclaim(', 'static void\nnative_defer(',
                'static void\nnative_reclaim(', 'static void\nnative_reclaim_init(',
@@ -531,7 +590,7 @@ def main():
     args = ap.parse_args()
     repo = Path(__file__).resolve().parents[2]
     checker = runpy.run_path(str(repo / 'tools/raphael/check-patch-series.py'))
-    selected = {GPU, FB, 'bsd/dev/sweet_a630.c', 'bsd/dev/sweet_fb.c', 'bsd/sys/sweet_fb_stats.h',
+    selected = {GPU, FB, 'bsd/dev/sweet_a630.c', 'bsd/dev/sweet_cpufreq.c', 'bsd/dev/sweet_fb.c', 'bsd/sys/sweet_fb_stats.h',
                 'iokit/Kernel/arm/SweetAdrenoABI.h',
                 *('iokit/Kernel/arm/' + n for n in HEADERS)}
     with tempfile.TemporaryDirectory(prefix='raphael-official-binding-') as td:
@@ -571,6 +630,7 @@ def main():
         subprocess.run([args.compiler, *flags, str(test), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=30)
         stats_test(tmp, fb, (tmp / 'bsd/dev/sweet_fb.c').read_text(), args.compiler, args.sanitize)
+        cpu_steering_test(tmp, (tmp / 'bsd/dev/sweet_cpufreq.c').read_text(), args.compiler, flags)
         gpu = (tmp / 'bsd/dev/sweet_a630.c').read_text()
         native_bo_test(tmp, cpp, gpu, fb, args.compiler, flags, repo, args.native_metal)
         display_wait_test(tmp, fb, gpu, args.compiler, flags)

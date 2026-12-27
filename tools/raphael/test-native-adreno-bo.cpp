@@ -115,9 +115,10 @@ static struct { bool a640; uint32_t chipid; } board{true, 0x06040001}, *gb = &bo
 static struct { unsigned mhz; } gpu_levels[] = {{710}};
 static uint32_t a630_level_max, a630_suspends;
 enum { gmu, GMU_AO_COUNTER_H, GMU_AO_COUNTER_L, GMU_AO_AHB_FENCE_CTRL, GMU_AHB_FENCE_STATUS,
-       GMU_RPMH_POWER_STATE, cc, GPUCC_GX_GDSCR, smmu_base, CP_CB, SMMU_CB_FSR,
+       GMU_RPMH_POWER_STATE, cc, GPUCC_GX_GDSCR, testSmmuBase, CP_CB, SMMU_CB_FSR,
        A6XX_CP_RB_RPTR, A6XX_CP_RB_WPTR, A6XX_CP_ALWAYS_ON_COUNTER, SMMU_CB_FAR, SMMU_CB_FSYNR0,
        SMMU_CB_TLBIALL, SMMU_CB_TLBSYNC, SMMU_CB_TLBSTATUS };
+static vm_offset_t smmu_base = testSmmuBase;
 static unsigned SMMU_CB(unsigned id) { return id; }
 static uint64_t timer;
 static uint32_t gpu_rd(unsigned base, unsigned reg) {
@@ -200,10 +201,25 @@ static void tick() {
     assert(!gpuLock.held);
 }
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *out) { *out = n; }
+static unsigned waitPolls, burstNotifications;
+static int pacingArg = -1;
+static void PE_parse_boot_argn(const char *key, int *value, size_t bytes) {
+    assert(!std::strcmp(key, "sweetgpupace") && bytes == sizeof(*value));
+    if (pacingArg != -1) *value = pacingArg;
+}
+static void a640_burst_submit() {
+    assert(gpuLock.held && !published.empty() && published.back() == issued);
+    ++burstNotifications;
+}
 static void delay_for_interval(unsigned n, uint64_t unit) {
     assert(!gpuLock.held);
+    ++waitPolls;
     now += n * unit;
     if (onWait) { auto fn = std::move(onWait); onWait = {}; fn(); }
+}
+static void clock_delay_until(uint64_t deadline) {
+    assert(deadline > now && deadline - now <= NSEC_PER_MSEC);
+    delay_for_interval(unsigned(deadline - now), 1);
 }
 static void IOSleep(unsigned ms) { delay_for_interval(ms, NSEC_PER_MSEC); }
 static bool sweet_gpu_recover(const char *) {
@@ -567,8 +583,10 @@ int main() {
     ringFull = true;
     assert(submitJob() == kIOReturnIOError && !ticket.fence && published.empty());
     assert(issued == 100 && epoch == 1 && !a630_dev.lost && a630_dev.hangs == 2);
+    assert(!burstNotifications);
     ringFull = false;
     assert(!submitJob() && ticket.fence == issued);
+    assert(burstNotifications == 1);
     // PM4 type-7 packets as observed at WPTR, including an IB straddling the physical ring end.
     const std::vector<uint32_t> expected = {
         0x70460001, 24, 0x70460001, 25,
@@ -577,6 +595,22 @@ int main() {
     };
     assert(published == expected && hwWptr == 10);
     assert(wait(issued) == kIOReturnTimeout && wait(issued + (1ull << 32)) == kIOReturnBadArgument);
+    configurePacing(0x06030001);
+    assert(!gA640PacedWait);
+    pacingArg = 0; configurePacing(board.chipid);
+    assert(!gA640PacedWait);
+    waitPolls = 0;
+    assert(wait(issued, 2000000) == kIOReturnTimeout && waitPolls == 20);
+    pacingArg = -1; configurePacing(board.chipid);
+    assert(gA640PacedWait);
+    for (uint64_t ns : {0u, 1u, 49999u, 50000u, 110001u, 2000000u, 2300001u}) {
+        const uint64_t before = now;
+        waitPolls = 0;
+        assert(wait(issued, ns) == kIOReturnTimeout && now - before == ns);
+        if (!ns) assert(!waitPolls);
+        if (ns == 2000000) assert(waitPolls == 10);
+    }
+    std::puts("PASS A640 fence deadlines: zero/short/tail waits, 2 ms replay 20 -> 10 polls");
     legacy = {4096, 0, 0};
     assert(call(SWEET_GPU_SEL_GEM_NEW, &legacy, sizeof(legacy), &legacy, sizeof(legacy)) == kIOReturnBusy);
     assert(!legacy.handle && pages.size() == 2 && live == 1);

@@ -134,6 +134,39 @@ no fixups, arm64e header, ad hoc signature). Besides the backboardd gate above, 
 `/private/var/tmp/bgmtl.fddebug` into `FD_MESA_DEBUG`, and logs each start to `/private/var/tmp/bgmtl-env.log`.
 It was used for the A/B tests (`nobin` and `sysmem,nolrz,noubwc` did not change the flicker).
 
+## Interactive CPU and A640 policy (0315, host tested only)
+
+Based on the [UniXNU power guide, section 5](https://github.com/UniXNU/UniXNU/blob/4a9aab78c1f42c1819ad8e994da7743e4ad1e14a/docs/zh/porting/power.md#power)
+and [GPU diagnostics](https://github.com/UniXNU/UniXNU/blob/4a9aab78c1f42c1819ad8e994da7743e4ad1e14a/docs/zh/porting/gpu-diagnostics.md).
+Raphael uses SM8150, a single SMP cluster and a single A640 ring. It does not
+have sheng's CPU frequency controller, GPU level table or fence interrupt path.
+
+| Default on Raphael | Behavior | Rollback |
+| --- | --- | --- |
+| `sweetamp=1` | After all eight CPUs are up, verify logical IDs and MPIDRs against `tools/mkadt.py`. Reuse 0191 to prefer idle Gold/Prime cores for user threads at `sweetamp_prio` (default 31) or above, and Silver for other threads. No pinning or frequency writes. | `sweetamp=0` |
+| `sweetgpuburst=1` | With `sweetgpu=8 sweetgpufreq=g`, the first successful submit or a gap of at least 100 ms can wake PM. For 50 ms, pending work can request `min(sweetgpuboost, sweetgpumax)` (normally L3, 427 MHz). No extra vote for completed work. Normal downclock hysteresis still applies. | `sweetgpuburst=0` |
+| `sweetgpupace=1` | A640 user-client waits release the lock and request 50 us polls for the first 100 us, then 250 us until 2 ms, then 1 ms. Poll deadlines are capped by the caller's timeout and the existing safety limit. Scheduling can still delay the actual return. | `sweetgpupace=0` |
+
+Host replay: `python3 tools/raphael/test-official-gpu.py --compiler clang++ --sanitize`
+and `python3 tools/raphael/test-fb-deadlines.py`. A simulated unfinished 2 ms
+wait takes 10 delay calls instead of 20. This is not a CPU time or FPS result.
+
+For device A/B, keep the kernel, compositor, 60 Hz mode, temperature range and
+swipe sequence fixed. Start with all three rollbacks, then enable one policy
+at a time. Record boot identity and before/after snapshots:
+
+```sh
+sysctl -n kern.uuid kern.bootsessionuuid kern.bootargs
+sysctl -n kern.sweet_cpufreq kern.sweet_gpu kern.sweet_fb
+```
+
+Expect `mode=off amp=on amp_big=0xf0` with the validated topology. Zero CPU
+kHz means the firmware owns frequency, not that a core is stopped. Compare
+`burst_votes`, `dcvs_errors`, `hangs`, `recoveries`, `gpu_hold_timeouts`,
+`gpu_drops` and `scanout_latched` deltas alongside CPU use and temperature.
+`burst_level` is a configured target, not a hardware measurement. Neither a
+submission nor a completed GPU fence proves a displayed frame.
+
 ## Clock and battery (patch 0262)
 
 Checked on the phone 2026-11-06 (kernel run 42190048551, image T12):

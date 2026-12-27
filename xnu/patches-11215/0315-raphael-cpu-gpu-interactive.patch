@@ -1,0 +1,211 @@
+Raphael: steer idle CPUs, wake A640 DCVS on new work and pace fence waits
+
+Reuse 0191's idle-only scheduler policy, never the SDM845 OSM registers.
+Adapt the UniXNU power guide's post-idle boost to this single-ring A640:
+only the PM thread votes, and only for work still pending. This driver has
+no fence interrupt handler, so cap each poll at the caller's deadline.
+
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -507,8 +507,19 @@ cf_amp_setup(void)
+ 	const ml_topology_info_t *topo = ml_get_topology_info();
+ 	uint64_t big = 0, little = 0;
+ 
++	if (sweet_board_raphael()) {
++		/* mkadt.py: Silver 0-3, Gold 4-6, Prime 7, all in one SMP cluster. */
++		if (topo->num_cpus != 8) {
++			return;
++		}
++		for (unsigned i = 0; i < 8; i++) {
++			if ((unsigned)topo->cpus[i].cpu_id != i || topo->cpus[i].phys_id != (i << 8)) {
++				return;
++			}
++		}
++	}
+ 	for (unsigned i = 0; i < topo->num_cpus && i < 8; i++) {
+-		if (topo->cpus[i].phys_id >= 0x400u) {  /* MPIDR Aff1 4-7: Cortex-A75 */
++		if (topo->cpus[i].phys_id >= 0x400u) {  /* MPIDR Aff1 4-7 */
+ 			big |= 1ULL << topo->cpus[i].cpu_id;
+ 		} else {
+ 			little |= 1ULL << topo->cpus[i].cpu_id;
+@@ -522,5 +533,5 @@ cf_amp_setup(void)
+ 	cf_amp_big = big;
+ 	cf_amp_on = true;
+-	printf("SWEET AMP: idle-core steering on: A75 mask 0x%llx, A55 mask 0x%llx, base_pri >= %d takes an A75 first\n",
++	printf("SWEET AMP: idle-core steering on: big mask 0x%llx, little mask 0x%llx, base_pri >= %d takes a big core first\n",
+ 	    big, little, cf_amp_pri);
+ }
+@@ -622,6 +633,6 @@ sweet_cpufreq_max(void)
+ 	thread_t thread;
+ 
+-	bool gpu_only = sweet_board_raphael();
+-	if ((!gpu_only && !sweet_board_beryllium()) || cf_started) {
++	bool raphael = sweet_board_raphael();
++	if ((!raphael && !sweet_board_beryllium()) || cf_started) {
+ 		return;
+ 	}
+@@ -634,5 +645,5 @@ sweet_cpufreq_max(void)
+ 		(void)PE_parse_boot_argn("sweetcpuinput_khz", &khz, sizeof(khz));
+ 		cf_in_ms = (uint32_t)(ms < 1 ? 300 : MIN(ms, 5000));
+-		cf_in_khz = khz > 0 ? (uint32_t)khz : 0;
++		cf_in_khz = !raphael && khz > 0 ? (uint32_t)khz : 0;
+ 		if (on) {
+ 			nanoseconds_to_absolutetime((uint64_t)cf_in_ms * NSEC_PER_MSEC, &cf_in_hold_abs);
+@@ -642,11 +653,16 @@ sweet_cpufreq_max(void)
+ 		    cf_in_ms, cf_in_khz);
+ 	}
+-	if (gpu_only) {
+-		cf_mode = MODE_OFF;
+-		return;
+-	}
+-	(void)PE_parse_boot_argn("sweetcpufreq", arg, sizeof(arg));
+ 	(void)PE_parse_boot_argn("sweetamp", &cf_amp, sizeof(cf_amp));
+ 	(void)PE_parse_boot_argn("sweetamp_prio", &cf_amp_pri, sizeof(cf_amp_pri));
++	if (raphael) {
++		/* Use only the existing steering-only worker, even with sweetcpufreq=gov. */
++		cf_dom[1].name = "A76";
++		if (cf_amp_pri < 1 || cf_amp_pri > 127) {
++			cf_amp_pri = 31;
++		}
++		strlcpy(arg, "off", sizeof(arg));
++	} else {
++		(void)PE_parse_boot_argn("sweetcpufreq", arg, sizeof(arg));
++	}
+ 	if (!strcmp(arg, "off") || !strcmp(arg, "0")) {
+ 		cf_mode = MODE_OFF;
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -386,4 +386,6 @@
+ static uint32_t a640_display_level, a640_display_fence;
+ static uint32_t a640_display_hints, a640_display_votes;
++static uint32_t a640_burst_level, a640_burst_votes;
++static uint64_t a640_burst_last, a640_burst_until, a640_burst_gap, a640_burst_hold;
+ static void *gmu_fw;                    /* kept for warm re-boots (stage 8 only) */
+ static size_t gmu_fw_size;
+@@ -3935,4 +3937,21 @@ ring_time(uint32_t seq, unsigned end)
+ }
+ 
++/* Called under the GPU lock, only after WPTR was published. A burst is a
++ * single bounded opportunity, not a sliding boost on every submission. */
++static void
++a640_burst_submit(void)
++{
++	if (!a640_burst_level || !a630_gov) {
++		return;
++	}
++	uint64_t now = mach_absolute_time();
++	bool first = !a640_burst_last || now - a640_burst_last >= a640_burst_gap;
++	a640_burst_last = now;
++	if (first && a630_level < a640_burst_level) {
++		a640_burst_until = now + a640_burst_hold;
++		thread_wakeup((event_t)&a630_pm_chan);
++	}
++}
++
+ /*
+  * One submission: invalidate the CCU, run each indirect buffer, then write the
+@@ -4039,4 +4058,5 @@ gpu_submit_ibs(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned count, bool display)
+ 	ring_flush();
+ 	a630_dev.submissions++;
++	a640_burst_submit();
+ 	if (a630_dev.submissions <= 8 || gpu_r(A6XX_CP_RB_WPTR) != ring_wptr) {
+ 		printf("SWEET GPU: submit %u: %u IB(s) first %#llx/%u dw, ring %u dw -> WPTR %u, reads back WPTR %u RPTR %u; AHB fence %#x dropped %#x RPMH %#x\n",
+@@ -4460,4 +4480,5 @@ gpu_suspend(bool quiet)
+ 	a630_awake = false;
++	a640_burst_last = a640_burst_until = 0;
+ 	a630_suspends++;
+ 	a630_quiet = 0;
+ 	if (st != GPU_HW_SLUMBER) {
+@@ -4527,4 +4548,5 @@ sweet_gpu_recover(const char *why)
+ 	}
+ 	a630_recoveries++;
++	a640_burst_last = a640_burst_until = 0;
+ 	printf("SWEET GPU: RECOVERY %u/%u (%s)\n", a630_recoveries, a630_recover_max, why);
+ 	if (a630_awake) {
+@@ -4703,17 +4725,23 @@ gpu_interactive_tick(uint64_t now)
+ 	}
+-	unsigned lvl = MAX(input, display);
++	unsigned burst = 0;
++	if (a630_gov && a630_awake && now < a640_burst_until && !sweet_gpu_fence_done(a630_dev.seqno)) {
++		burst = MIN(a640_burst_level, a630_level_max);
++	}
++	unsigned lvl = MAX(input, MAX(display, burst));
+ 
+ 	if (lvl && a630_level < lvl) {
+ 		if (!a630_awake) {
+ 			a630_level = lvl;
+ 		} else if (gpu_set_level(lvl)) {
+-			if (display > input) {
++			if (burst > MAX(input, display)) {
++				__atomic_fetch_add(&a640_burst_votes, 1, __ATOMIC_RELAXED);
++			} else if (display > input) {
+ 				__atomic_fetch_add(&a640_display_votes, 1, __ATOMIC_RELAXED);
+ 			} else {
+ 				a630_input_votes++;
+ 			}
+ 		}
+ 	}
+-	return display;
++	return MAX(display, burst);
+ }
+ 
+@@ -4835,10 +4863,11 @@ sweet_gpu_sysctl SYSCTL_HANDLER_ARGS
+ 	    "suspends=%u resumes=%u recoveries=%u hangs=%u idle_ms=%u hwcg=%u boost_level=%u boosted=%u submits_100ms=%u dcvs_sets=%u dcvs_errors=%u input_level=%u input_ms=%u input_boosts=%u input_boosted=%u input_votes=%u "
+-	    "display_level=%u display_hints=%u display_votes=%u gvm_tables=%u/%u gvm_free_ranges=%u total_ms=%llu res_ms=",
++	    "display_level=%u display_hints=%u display_votes=%u burst_level=%u burst_votes=%u gvm_tables=%u/%u gvm_free_ranges=%u total_ms=%llu res_ms=",
+ 	    state, lvl, lvl ? gpu_levels[lvl].mhz : 0, a630_level_max, a630_gov ? "gov" : "fixed", gov_busy_pct, clients, pids,
+ 	    a630_dev.seqno, a630_dev.ready && cp_memory ? *(volatile uint32_t *)(cp_memory + SCRATCH_OFF + SCRATCH_FENCE) : 0,
+ 	    a630_suspends, a630_resumes, a630_recoveries, a630_dev.hangs, a630_idle_ms, a630_hwcg, a630_boost_level, (unsigned)(a630_boost_level && mach_absolute_time() < gov_boost_until), gov_rate, a630_level_sets, a630_dcvs_errors,
+ 	    a630_input_level, a630_input_ms, a630_input_events, (unsigned)(a630_input_level && mach_absolute_time() < a630_input_until), a630_input_votes,
+ 	    __atomic_load_n(&a640_display_level, __ATOMIC_RELAXED), __atomic_load_n(&a640_display_hints, __ATOMIC_RELAXED),
+-	    __atomic_load_n(&a640_display_votes, __ATOMIC_RELAXED), ptp_used, (unsigned)PTP_PAGES, gvm_nfree, tot / NSEC_PER_MSEC);
++	    __atomic_load_n(&a640_display_votes, __ATOMIC_RELAXED), a640_burst_level, __atomic_load_n(&a640_burst_votes, __ATOMIC_RELAXED),
++	    ptp_used, (unsigned)PTP_PAGES, gvm_nfree, tot / NSEC_PER_MSEC);
+ 	(void)now_in;
+ 	for (unsigned i = 0; i < 8 && n > 0 && (size_t)n < sizeof(buf); i++) {
+@@ -5160,4 +5189,11 @@ sweet_a630_probe(void)
+ 		if (gb->a640 && a630_gov && mode == 8) {
++			int burst = 1;
++			(void)PE_parse_boot_argn("sweetgpuburst", &burst, sizeof(burst));
++			if (burst == 1 && a630_boost_level) {
++				a640_burst_level = MIN(a630_boost_level, a630_level_max);
++				nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &a640_burst_gap);
++				nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &a640_burst_hold);
++			}
+ 			int level = 4;  /* Raphael L4, 499 MHz. sweetgpuwait=0 disables the hint. */
+ 			(void)PE_parse_boot_argn("sweetgpuwait", &level, sizeof(level));
+ 			if (level > 0 && level < (int)GPU_NLEVELS) {
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -75,4 +75,5 @@
+ #define WAIT_PATIENCE_MS        5000    /* a wait that asks for more than this is cut here and the GPU declared lost */
+ #define CLOSE_PATIENCE_MS       2000
++static bool gA640PacedWait;
+ #define IOVA_UNSET              0
+ #define GPU_PAGE                0x1000ull       /* SMMU granule; never PAGE_SIZE (16 KiB) */
+@@ -420,4 +421,7 @@ SweetAdrenoPublish(void)
+ 		(void)sweet_gpu_param(3, &chip);        /* CHIP_ID: 0x06030001 Poco F1, 0x06040001 raphael (A640) */
++		int paced = 1;
++		(void)PE_parse_boot_argn("sweetgpupace", &paced, sizeof(paced));
++		gA640PacedWait = chip == 0x06040001 && paced == 1;
+ 		svc->setProperty("SweetGPUChipID", chip, 32);
+ 		svc->setProperty("SweetGPUABIMinor", (uint64_t)2, 32);
+ 		IOService *platform = IOService::getPlatform();
+@@ -627,7 +631,16 @@ SweetAdrenoUserClient::waitFence(uint32_t fence, uint64_t ns)
+ 			return false;
+ 		}
+ 		sweet_gpu_unlock();
+-		if (waited < early) {           /* short jobs: spin; longer ones: sleep a millisecond at a time */
++		if (gA640PacedWait) {
++			/* Two short probes, then back off. Include lock and fault-check
++			 * time in the poll budget; never round a short timeout up to 1 ms. */
++			uint64_t fast, step;
++			nanoseconds_to_absolutetime(100 * NSEC_PER_USEC, &fast);
++			unsigned us = waited < fast ? 50 : (waited < early ? 250 : 1000);
++			nanoseconds_to_absolutetime(us * NSEC_PER_USEC, &step);
++			uint64_t remaining = (limit < cap ? limit : cap) - waited;
++			clock_delay_until(began + waited + (step < remaining ? step : remaining));
++		} else if (waited < early) {
+ 			delay_for_interval(100, NSEC_PER_USEC);
+ 		} else {
+ 			IOSleep(1);
