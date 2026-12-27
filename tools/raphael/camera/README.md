@@ -1,17 +1,11 @@
 # Raphael Camera on iOS 18
 
-The root workflow sets `RENEGADE_RAPHAEL_CAMERA_ICON=1` for iOS 18. The staged
-`com.apple.camera` bundle has `SBAppTags = [still-camera]` but Raphael reports
-`still-camera = false`. Remove this one tag only when it is the entire list
-and the bundle and executable match. This does not change camera permissions,
-the global capability cache, other apps or the recorder service. Set the same
-variable for a local `renegade root` or `renegade update`. Omitting it leaves
-the existing plist alone, including changes made by a previous build.
-
-The registration list runs on first boot. Updating an already registered app
-on a live device requires a separate registration of `/Applications/Camera.app`
-with `sweetuicache`, after backing up the original plist. Do not clear the
-whole icon layout. The boot image alone does not install this change.
+The tested iOS 18 `com.apple.camera` bundle had `SBAppTags = [still-camera]`
+but Raphael reported `still-camera = false`. The icon was restored separately
+by backing up the original plist, removing just that single tag and registering
+only `/Applications/Camera.app` again. This branch does not modify the root
+filesystem, camera permissions, capability cache or recorder service. The
+kernel and boot image alone do not install the icon fix.
 
 ## Checks
 
@@ -19,7 +13,6 @@ From the repo root, with an iPhoneOS SDK (`SDKROOT` or Xcode):
 
 ```sh
 sh tools/raphael/camera/build.sh out-camera
-python3 -B -m unittest discover -s tools/renegade/tests -p test_camera_icon.py -v
 python3 -B -m unittest discover -s tools/raphael/camera -v
 ```
 

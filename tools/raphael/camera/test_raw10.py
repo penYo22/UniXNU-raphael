@@ -14,6 +14,7 @@ class Raw10(unittest.TestCase):
         cls.root = Path(tmp.name)
         cls.tool = cls.root/'camera-raw10'
         subprocess.run([os.environ.get('CLANG', 'clang'), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
+                        '-D_DARWIN_C_SOURCE=1',  # Darwin hides O_NOFOLLOW in strict POSIX mode.
                         '-O2', '-Wall', '-Wextra', '-Werror', '-pedantic',
                         str(Path(__file__).with_name('raw10.c')), '-o', cls.tool], check=True)
 
@@ -51,6 +52,13 @@ class Raw10(unittest.TestCase):
         fifo = self.root/'pipe'
         os.mkfifo(fifo)
         self.assertEqual(self.compare(fifo, a, 3), '')
+
+    def test_reject_symlink_to_complete_frame(self):
+        frame = self.buffer('frame', bytes([0, 1, 128, 255, 0xe4]))
+        link = self.root/'link'
+        link.symlink_to(frame)
+        self.assertEqual(self.compare(link, frame, 3), '')
+        self.assertEqual(self.compare(frame, link, 3), '')
 
     def test_auxiliary_stream_or_invalid_stride(self):
         for args in [dict(dt='0x34'), dict(vc='1'), dict(stride=4999), dict(stride=8193),
