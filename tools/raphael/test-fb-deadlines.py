@@ -220,6 +220,20 @@ static void sweet_hold(SweetSurface *s, bool on) {
     check(s && !on, "zcPoll only unpins prior surface references"); ++unpins;
 }
 #endif
+#ifdef CHECK_PACING
+constexpr uint64_t NSEC_PER_SEC = 1000000000;
+constexpr unsigned SWEET_FB_NOTIFY_VSYNC = 1, SWEET_FB_BL_STEPS = 12;
+static uint64_t sweet_abs_us(uint64_t time) { return time / NSEC_PER_USEC; }
+struct IOMobileFramebufferUserClient {
+    uint64_t stamp = 0;
+    unsigned getCount() const { return 1; }
+    auto *getObject(unsigned) { return this; }
+    void notify(unsigned type, const uint64_t *values, unsigned count) {
+        check(type == SWEET_FB_NOTIFY_VSYNC && count == 6, "expected vsync notification");
+        stamp = values[2] | (values[3] << 32);
+    }
+};
+#endif
 struct Queue {
     unsigned fFlushTicks = 2, fence = 0, releases = 0, displayed = 0, calls = 0;
     uint32_t fPendEpoch = 8, fCurEpoch = 0;
@@ -241,7 +255,7 @@ struct Queue {
     struct {
         unsigned coalesced = 0, swapCancelled = 0, swapWaits = 0, swapWaitTimeouts = 0;
         unsigned gpuHolds = 0, gpuHoldTimeouts = 0, gpuDrops = 0, gpuLateHolds = 0, gpuSlowReady = 0;
-        unsigned scLatched = 0, scGuardTimeouts = 0;
+        unsigned scLatched = 0, scGuardTimeouts = 0, scanRetries = 0, ticks = 0;
         uint64_t swapWaitAbs = 0;
     } fSt;
 #ifdef CHECK_CANCELLED
@@ -276,7 +290,36 @@ struct Queue {
     }
     bool scanGpuActive() { return false; }
     void quietConsole() {}
-    bool zcPresent(uint8_t *rec, uint32_t) { present(rec); return true; }
+#ifdef CHECK_PACING
+    bool fPaceSync = true, fOfficialLatch = true, fVsyncSmooth = false, fLatchCoarseWake = false;
+    bool fScanGpuBusy = false, fPendRetried = false, fZc = false;
+    bool refuse = false, transient = false, replace = false, queueScan = false;
+    uint64_t fVsyncCount = 0, fLastStamp = 0, fNextVsyncAbs = 0, fOfficialLatchAnchor = 0;
+    uint64_t fPhaseAbs = 0, fPeriodAbs = 0;
+    IOTimerEventSource vsyncTimer;
+    IOMobileFramebufferUserClient client, *fClients = &client;
+    bool fBlOK = false, fBlOffFailed = false, fBlackDone = true;
+    unsigned fBlPos = 0, fBlReq = 0, fBlReqApplied = 0, fBlRaw[2] = {};
+    bool blSet(bool) { return true; }
+    void blackout() {}
+    void statsTick(uint64_t) {}
+    void hudTick(uint64_t) {}
+    bool pacedScanout() const;
+    static void vsyncFired(void *, IOTimerEventSource *);
+#endif
+    bool zcPresent(uint8_t *rec, uint32_t) {
+#ifdef CHECK_PACING
+        if (refuse) {
+            if (transient) fScanGpuBusy = true;
+            if (replace) {
+                fPending[0] = 13; fDirty = true; fPendHold[0] = &surfaces[1];
+                fSwapTimer->setTimeoutUS(1);
+            }
+            return false;
+        }
+#endif
+        present(rec); return true;
+    }
     static void swapFired(void *, IOTimerEventSource *);
 #endif
     int fLock = 0;
@@ -291,18 +334,32 @@ struct Queue {
         return fence == 0 ? 1 : 0;
     }
 #endif
-    void present(uint8_t *record) { displayed = record[0]; }
+    void present(uint8_t *record) {
+        displayed = record[0];
+#ifdef CHECK_PACING
+        if (queueScan) { fScanoutQueuedAt = clock_now; flush = 1; fSwapScanID = 9; }
+#endif
+    }
 };
 static void IOLockUnlock(int) {}
 // PENDING_METHOD
 [[maybe_unused]] static void *IOMallocData(size_t n) { return std::malloc(n); }
 [[maybe_unused]] static void IOFreeData(void *p, size_t) { std::free(p); }
 static void queue_tick(Queue *fb, unsigned count) {
+#ifdef CHECK_PACING
+    // Run the whole production callback and account for vsync releases separately from early scans.
+    unsigned prior = released;
+    fb->fVsyncCount = count - 1;
+    Queue::vsyncFired(fb, &fb->vsyncTimer);
+    fb->releases += released - prior;
+    released = prior;
+#else
     // BEFORE_LOCK
     // QUEUE_BLOCK
     (void)dirty;
     for (auto *surface : taken) if (surface) ++fb->releases;
     // CANCEL_BLOCK
+#endif
 }
 #ifdef CHECK_CANCELLED
 static void wake_tests() {
@@ -357,11 +414,15 @@ static void wake_tests() {
 }
 #endif
 // SYNC_TESTS
+// PACING_TESTS
 static void queue_tests() {
 #ifdef CHECK_CANCELLED
     wake_tests();
 #ifdef CHECK_SYNC_SCANOUT
     sync_tests();
+#endif
+#ifdef CHECK_PACING
+    pacing_tests();
 #endif
     released = 0;
 #endif
@@ -516,6 +577,118 @@ static void sync_tests() {
 }
 '''
 
+PACING_TESTS = r'''
+static void pacing_tests() {
+    const uint64_t period = 16667000, base = 9000000000ull;
+    auto enable = [](Queue &q) { q.fSwapSync = q.fVsyncAlign = true; q.fPendEpoch = 7; q.fFlushTicks = 1; };
+    Queue q; enable(q); q.fDirty = false;
+    clock_now = base;
+    q.fOfficialLatchAnchor = base - 3000000;
+    q.fPhaseAbs = q.fLastStamp = base - 1;
+    queue_tick(&q, 1);
+    check(q.client.stamp == base && q.vsyncTimer.deadline == base + period - 500000,
+          "notify now, advance by at most 500 us despite a 2.5 ms error");
+    for (unsigned i = 2; i <= 121; ++i) {
+        uint64_t tick = q.vsyncTimer.deadline;
+        clock_now = tick + (i % 4) * 100000;
+        q.fOfficialLatchAnchor = tick - (i % 2 ? 4000000 : period - 2000000);
+        queue_tick(&q, i);
+        uint64_t expected = i % 2 ? tick + period - 500000 : tick + period + 500000;
+        check(q.vsyncTimer.deadline == expected && q.client.stamp == clock_now,
+              "alternating phase noise must not turn into an extra tick or stale stamp");
+    }
+    clock_now = q.vsyncTimer.deadline;
+    q.fOfficialLatchAnchor = clock_now - 700000;
+    queue_tick(&q, 122);
+    check(q.vsyncTimer.deadline == clock_now + period - 100000, "halve a small phase error");
+    for (int age : {-1, 17}) {
+        clock_now = q.vsyncTimer.deadline;
+        q.fOfficialLatchAnchor = age < 0 ? clock_now + 1 : clock_now - age * period - 3000000;
+        queue_tick(&q, 123);
+        check(q.vsyncTimer.deadline == clock_now + period, "ignore future or stale phase");
+    }
+    q.fOfficialLatchAnchor = 0;
+    clock_now = q.vsyncTimer.deadline + 5 * period;
+    queue_tick(&q, 124);
+    check(q.vsyncTimer.deadline == clock_now + period, "no burst after a stalled work loop");
+    clock_now = q.vsyncTimer.deadline + period / 2;
+    q.fOfficialLatchAnchor = clock_now - 11000000;
+    queue_tick(&q, 125);
+    check(q.vsyncTimer.deadline == clock_now + period / 2, "never advance inside the half-period floor");
+    uint64_t last = q.client.stamp;
+    queue_tick(&q, 126);
+    check(q.client.stamp == last + 1, "duplicate timer timestamp must advance");
+
+    Queue asleep; enable(asleep); asleep.fPowerOff = asleep.fWatching = asleep.fLatchCoarseWake = true;
+    asleep.fLastStamp = clock_now - 1;
+    asleep.fOfficialLatchAnchor = asleep.fPhaseAbs = clock_now - period / 2;
+    queue_tick(&asleep, 1);
+    check(asleep.client.stamp == clock_now && asleep.fDirty && !asleep.displayed && !asleep.calls &&
+          !asleep.fWatching && !asleep.fLatchCoarseWake && !asleep.fOfficialLatchAnchor,
+          "sleep keeps time moving without consuming the wake frame");
+    clock_now = asleep.vsyncTimer.deadline; asleep.fPowerOff = false;
+    queue_tick(&asleep, 2);
+    check(asleep.client.stamp == clock_now && asleep.vsyncTimer.deadline == clock_now + period &&
+          asleep.displayed == 7 && asleep.releases == 1, "first wake frame must not follow the pre-sleep anchor");
+
+    Queue scan; enable(scan); scan.queueScan = scan.fZc = scan.fLatchConfirm = true;
+    queue_tick(&scan, 1);
+    check(scan.fWatching && scan.timer.deadline > clock_now && !scan.swapReady(9),
+          "vsync-submitted frame arms the latch watcher without faking completion");
+    clock_now = scan.timer.deadline; scan.flush = 0;
+    Queue::swapFired(&scan, &scan.timer);
+    check(scan.swapReady(9) && scan.fSt.scLatched == 1 && !scan.fWatching, "watcher retires exactly once");
+
+    for (unsigned mode = 0; mode < 9; ++mode) {
+        Queue other; enable(other);
+        other.fPaceSync = mode != 0; other.fOfficialLatch = mode != 1;
+        other.fVsyncSmooth = mode == 2; other.fVsyncAlign = mode != 3;
+        other.fSwapDepth = mode == 4 ? 2 : 1; other.fLatePresent = mode == 5;
+        other.fEarly = mode != 6; other.fScanout = mode != 7; other.fSwapSync = mode != 8;
+        check(!other.pacedScanout(), "do not change legacy pacing modes");
+        if (!mode) {
+            other.fDirty = false; other.fPhaseAbs = clock_now - 2000000;
+            queue_tick(&other, 1);
+            check(other.client.stamp == other.fPhaseAbs && other.vsyncTimer.deadline == other.fPhaseAbs + period,
+                  "sweetfb_pace=0 restores 0317 stamps and rearming");
+        }
+    }
+    std::puts("PASS: 0318 full vsync callback, bounded slew, stale phase, late ticks, watcher and rollback");
+
+    for (unsigned mode = 0; mode < 7; ++mode) {
+        Queue r; enable(r); r.refuse = true; r.transient = mode != 2; r.replace = mode == 3;
+        r.fPaceSync = mode != 4; r.fPowerOff = mode == 5; r.fScanGpuBusy = true;
+        if (mode == 6) clock_now += 50000000;
+        unsigned prior = released;
+        Queue::swapFired(&r, &r.timer);
+        check(r.fDirty && !r.displayed && !r.fSt.gpuDrops, "keep the unscanned frame pending");
+        if (mode == 3) {
+            check(r.fPendHold[0] == &surfaces[1] && r.fPending[0] == 13 && released == prior + 1 &&
+                  !r.fSt.scanRetries && r.timer.deadline == clock_now + 1000, "preserve replacement and its kick");
+            continue;
+        }
+        check(r.fPendHold[0] == &surfaces[0] && released == prior, "no unpin on retry");
+        if (mode >= 2) {
+            check(!r.timer.deadline && !r.fSt.scanRetries, "no retry on static refusal, rollback, sleep or expiry");
+            continue;
+        }
+        check(r.timer.deadline == clock_now + 250000 && r.fSt.scanRetries == 1, "prompt retry on transient busy");
+        clock_now = r.timer.deadline; r.timer.deadline = 0;
+        r.refuse = mode == 1;
+        Queue::swapFired(&r, &r.timer);
+        check(!r.timer.deadline && r.fSt.scanRetries == 1, "no repeated kick on another refusal");
+        if (!mode) {
+            check(r.displayed == 7 && !r.fDirty && released == prior + 1, "recovered before next vsync");
+        } else {
+            check(r.fDirty && !r.displayed && released == prior, "second refusal waits for normal vsync");
+            queue_tick(&r, 1);
+            check(r.displayed == 7 && !r.fDirty && r.releases == 1, "normal fallback still owns the slot");
+        }
+    }
+    std::puts("PASS: 0318 single retry, preserved holds, replacement, refusal, sleep and 50 ms bound");
+}
+'''
+
 TIMER_TESTS = r'''
 static void timer_tests() {
     const uint64_t began = 1000000000;
@@ -647,7 +820,9 @@ def main():
             anchored = "uint64_t &scheduled" in helper
             call = ("sweet_fb_rearm_vsync(sender, fb->fNextVsyncAbs, now, nextUS, fb->fVsyncUS, panelAligned);"
                     if anchored else "sweet_fb_rearm_vsync(sender, now, nextUS, fb->fVsyncUS);")
-            if source.count(call) != 2:
+            paced = args.through is None or args.through >= 318
+            normal_call = call[:-2] + ',\n\t    paced, fb->fOfficialLatchAnchor);' if paced else call
+            if source.count(call) != (1 if paced else 2) or normal_call not in source:
                 raise AssertionError("both vsync callback exits must use the deadline helper")
             invocation = (
                 "sweet_fb_rearm_vsync(timer, scheduled, began, delay, period, aligned);"
@@ -689,6 +864,11 @@ def main():
                     for sig in ('bool\nAppleCLCD::syncScanout(void) const', 'int\nAppleCLCD::gpuGateOpen(',
                                 'bool\nAppleCLCD::latchedNow(void)', 'void\nAppleCLCD::zcPoll('):
                         early += '\n' + method(source, sig)
+                if args.through is None or args.through >= 318:
+                    assert 'fPendRetried = false;' in method(source, 'void\nAppleCLCD::swap(')
+                    early += '\n' + method(source, 'bool\nAppleCLCD::pacedScanout(void) const')
+                    early += '\n' + method(source, 'void\nAppleCLCD::vsyncFired(')
+                    harness = '#define CHECK_PACING\n' + harness.replace('// PACING_TESTS', PACING_TESTS)
                 bodies = (busy + '\n' + early).replace('AppleCLCD', 'Queue').replace('OSObject *', 'void *')
                 harness = '#define CHECK_SCAN_PENDING\n' + harness.replace('// CTL_DEFINES', '\n'.join(regs))
                 harness = harness.replace('// PENDING_METHOD', bodies)

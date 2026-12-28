@@ -310,7 +310,7 @@ struct AppleCLCD {
     uint32_t fLogicalW = 32, fLogicalH = 16, fScanStride = 320, fPendFence = 0, fSwapDone = 0, fCurSwapID = 1;
     uint32_t fLastFlush = 0, fScanBlitFence = 0, fScanBlitId = 0, fScanBlitEpoch = 0, fShotId = 0;
     uint32_t fScanGpuRest = 0, fScanGpuFails = 0, fZcFrames = 0;
-    bool fScanoutOn = false, fScanoutTried = false, fZcFront = false;
+    bool fScanoutOn = false, fScanoutTried = false, fZcFront = false, fScanGpuBusy = false;
     unsigned fPhys = 0, fRowBytes = 256, fWidth = 32, fHeight = 16, fScale = 1;
     unsigned fScaleXNum = 1, fScaleXDen = 1, fScaleYNum = 1, fScaleYDen = 1;
     int fPadX = 0, fPadY = 0;
@@ -940,20 +940,24 @@ int main() {
     fb.duringMapping = [] { ++issued; };
     const uint64_t entered = now;
     assert(!fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16));
-    assert(!shows && !fb.fZcCount && !src.holds && now == entered && !fb.fScanoutPin[0]);
+    assert(fb.fScanGpuBusy && !shows && !fb.fZcCount && !src.holds && now == entered && !fb.fScanoutPin[0]);
     assert(!fb.fScanoutQueuedAt && fb.fSwapScanID == 4 && fb.fLatchSeenAbs == 17);
+    fb.fScanGpuBusy = false;
     fb.duringMapping = {};
     completed = issued;
     src.wrapDelta = 16;
     assert(!fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16) && !src.holds);
+    assert(!fb.fScanGpuBusy);
     src.wrapDelta = 0;
     src.cpuWrites++;
     duringSync = [] { ++issued; };
     assert(!fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16) && !src.holds && !shows);
+    assert(fb.fScanGpuBusy);
     duringSync = {};
     completed = issued;
     ++epoch; // recovery wrote the completion word, but invalidated the pending draw
     assert(!fb.scanoutPresent(&src, 98, 0, 0, 0, 0, 32, 16) && !src.holds && !shows);
+    assert(!fb.fScanGpuBusy);
     assert(!blit(32));
     display_epoch = epoch;
     fb.fCurEpoch = sweet_gpu_display_epoch();

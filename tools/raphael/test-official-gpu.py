@@ -65,7 +65,7 @@ struct AppleCLCD {
     uint32_t reg = 0;
     uintptr_t fMdp = reinterpret_cast<uintptr_t>(&reg);
     uint32_t fLastFlush = 1, fVsyncUS = 16667;
-    bool fWatching = false, fOfficialLatch = false, fVsyncAlign = false;
+    bool fWatching = false, fOfficialLatch = false, fVsyncAlign = false, fPaceSync = false;
     bool fLatchCoarseWake = false, fEarly = false, fScanout = false, fSwapSync = false, fPowerOff = false;
     bool fScanCopy = false, fScanGpu = false, fVsyncSmooth = false, fLatchConfirm = false, fNoReplace = false;
     int fScanBlitT = 0, fScanPanel = 0, fScanQueued = 0;
@@ -163,7 +163,7 @@ static void initialization_tests() {
         assert(fb.fScanCopy == (early && !scanout && copy));
         assert(fb.fScanGpu == (early && !scanout && copy == 2));
         assert(fb.fVsyncAlign == expected_align);
-        assert(fb.fOfficialLatch == (official != 0));
+        assert(fb.fOfficialLatch == (official != 0) && fb.fPaceSync);
         assert(fb.fSwapDepth == (depth == -1 || depth > 1 ? 2u : 1u));
         clock_now = 1000000000; const auto start = clock_now;
         if (!expected_sync) {
@@ -185,6 +185,11 @@ static void initialization_tests() {
         ++cases;
     }
     assert(cases == 1296);
+    boot_args.clear();
+    boot_args["sweetfb_pace"] = 0;
+    AppleCLCD legacy;
+    legacy.initOfficial();
+    assert(!legacy.fPaceSync && legacy.fOfficialLatch);
     std::puts("PASS actual pacing initialization: 1296 argument combinations, direct scan vs copy, phase gates, timer failure");
 }
 static void latch_tests() {
@@ -285,7 +290,8 @@ def stats_test(tmp, source, cache, compiler, sanitize):
     assert 'swap_cancelled=%llu ' in literals and 'c.swapCancelled,' in source
     assert 'gpu_late_holds=%llu gpu_slow_ready=%llu scan_guard_timeouts=%llu ' in literals
     assert 'c.gpuLateHolds, c.gpuSlowReady, c.scGuardTimeouts,' in source
-    assert len(conversions) == 77 and sum(kind == 's' for kind in conversions) == 3
+    assert 'scan_retries=%llu ' in literals and 'c.scanRetries,' in source
+    assert len(conversions) == 78 and sum(kind == 's' for kind in conversions) == 3
     publish = method(cache, 'void\nsweet_fb_stats_publish(const char *text)')
     handler = method(cache, 'static int sweet_fb_sysctl SYSCTL_HANDLER_ARGS')
     cache_source = tmp / 'bsd/dev/stats-cache-test.c'

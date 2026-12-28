@@ -1,0 +1,161 @@
+Raphael: slew the display timer and re-kick a deferred direct scan
+
+Adapt UniXNU/GopFramebuffer 9c23b508716d5aef18e2cbc319fcb7c8c1e00444
+(NativeLegacyDisplay::vsyncTick, including 439baa2's deferred kick).
+Sweet has no VBlank IRQ or macOS request queue. Use the fine-poll latch
+anchor, report the actual notification time, and steer the next absolute
+deadline towards the panel edge plus 500 us. Never infer completion from
+the timer. Limit the extra kick to one transient map/cache race per swap;
+the existing fence, epoch, hold, latch and cancellation rules still apply.
+sweetfb_pace=0 restores 0317 scheduling.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -520,3 +520,7 @@
+ 	bool          fPendHinted;      /* at most one governor hint per pending swap, under fLock */
++	bool          fPendRetried;     /* extra early scan attempt, under fLock */
++	bool          fScanGpuBusy;     /* transient refusal during zcPresent, work loop only */
++	bool          fPaceSync;
++	bool          pacedScanout(void) const;
+ 	bool          syncScanout(void) const;
+ 	int           gpuGateOpen(uint64_t now);   /* 1 open, 0 retry, 2 expired or reset */
+@@ -553,3 +557,4 @@
+ 		uint64_t gpuHolds, gpuHoldTimeouts;                     /* GPU wait polls and expired swaps */
+ 		uint64_t gpuLateHolds, gpuSlowReady, scGuardTimeouts;   /* late polls, slow gate opens, stuck pipe escapes */
++		uint64_t scanRetries;                                  /* deferred direct scan kicks */
+ 		uint64_t gpuDrops;                                      /* 0279: frames dropped because the GPU never finished them */
+@@ -737,3 +742,6 @@
+ 	fLatchCoarseWake = false;
+ 	fOfficialLatchAnchor = 0;
++	uint32_t pace = 1;
++	(void)PE_parse_boot_argn("sweetfb_pace", &pace, sizeof(pace));
++	fPaceSync = pace != 0;
+ 	PE_Video video;
+@@ -1232,9 +1240,32 @@
+ sweet_fb_rearm_vsync(IOTimerEventSource *sender, uint64_t &scheduled, uint64_t began,
+-    uint32_t delayUS, uint32_t periodUS, bool panelAligned)
++    uint32_t delayUS, uint32_t periodUS, bool panelAligned, bool paced = false, uint64_t anchor = 0)
+ {
+ 	uint64_t period;
+ 	nanoseconds_to_absolutetime((uint64_t)periodUS * NSEC_PER_USEC, &period);
+ 	uint64_t deadline = (scheduled == 0 ? began : scheduled) + period;
+-	if (panelAligned) {
++	if (paced && period) {
++		/* A late callback must not be followed by a burst of display links. */
++		if (deadline <= began || deadline - began < period / 2) {
++			deadline = began + period;
++		}
++		if (anchor && began >= anchor && began - anchor <= 16 * period) {
++			uint64_t slew;
++			nanoseconds_to_absolutetime(500 * NSEC_PER_USEC, &slew);
++			if (slew > period / 4) {
++				slew = period / 4;
++			}
++			/* Half the wrapped phase error, bounded in both directions. */
++			const uint64_t rem = (deadline - anchor + period - slew) % period;
++			const bool advance = rem <= period / 2;
++			uint64_t step = (advance ? rem : period - rem) / 2;
++			if (step > slew) {
++				step = slew;
++			}
++			if (advance && step > deadline - began - period / 2) {
++				step = deadline - began - period / 2;
++			}
++			deadline = advance ? deadline - step : deadline + step;
++		}
++	} else if (panelAligned) {
+ 		uint64_t delay;
+ 		nanoseconds_to_absolutetime((uint64_t)delayUS * NSEC_PER_USEC, &delay);
+@@ -1265,4 +1296,9 @@
+ 	uint32_t nextUS = fb->fVsyncUS;
+ 	bool panelAligned = false;
+-	if (fb->fVsyncAlign) {
++	const bool paced = fb->pacedScanout();
++	if (paced) {
++		/* Do not project a late phase observation back onto the preceding frame. */
++		stamp = now > fb->fLastStamp ? now : fb->fLastStamp + 1;
++		fb->fLastStamp = stamp;
++	} else if (fb->fVsyncAlign) {
+ 		uint64_t ph = __atomic_load_n(&fb->fPhaseAbs, __ATOMIC_ACQUIRE);
+@@ -1309,3 +1345,8 @@
+ 	if (fb->fPowerOff) {
++		if (paced) {
++			/* Do not train the next wake from a pre-sleep busy-to-clear edge. */
++			fb->fOfficialLatchAnchor = 0;
++			fb->fWatching = fb->fLatchCoarseWake = false;
++		}
+ 		/*
+ 		 * Backlight ramp down (WLED over SPMI), one step per vsync; if that
+@@ -1351,4 +1392,7 @@
+ 	if (rec != NULL) {
+ 		fb->present(rec);
++		if (paced && fb->fScanoutQueuedAt) {
++			fb->latchWatch(); /* a scan submitted by vsync needs a watcher too */
++		}
+ 	}
+ 	if (fb->fZc) {
+@@ -1376,4 +1420,11 @@
+ 	fb->statsTick(now);
+ 	fb->hudTick(now);
+-	sweet_fb_rearm_vsync(sender, fb->fNextVsyncAbs, now, nextUS, fb->fVsyncUS, panelAligned);
++	sweet_fb_rearm_vsync(sender, fb->fNextVsyncAbs, now, nextUS, fb->fVsyncUS, panelAligned,
++	    paced, fb->fOfficialLatchAnchor);
++}
++
++bool
++AppleCLCD::pacedScanout(void) const
++{
++	return fPaceSync && fOfficialLatch && fVsyncAlign && !fVsyncSmooth && syncScanout();
+ }
+@@ -1532,3 +1583,4 @@
+ 	fb->quietConsole();
++	fb->fScanGpuBusy = false;
+ 	if (fb->zcPresent(fb->fEarlyRec, get32(fb->fEarlyRec, 0x104))) {
+ 		fb->fEmptyBlackArmed = false;
+@@ -1550,4 +1602,15 @@
+ 		fb->fDirty = true;
+ 		memcpy(fb->fPendHold, taken, sizeof(taken));
++		/* A draw submitted during mapping or cache sync missed the first gate.
++		 * Only kick the restored slot; never overwrite a newer SwapEnd's timer. */
++		if (fb->fScanGpuBusy && !fb->fPendRetried && !fb->fPowerOff && fb->pacedScanout()) {
++			uint64_t cap;
++			nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &cap);
++			if (mach_absolute_time() - fb->fPendAbs < cap) {
++				fb->fPendRetried = true;
++				fb->fSt.scanRetries++;
++				fb->fSwapTimer->setTimeoutUS(250);
++			}
++		}
+ 	} else {
+ 		memcpy(dropped, taken, sizeof(dropped));        /* a newer swap replaced it while we looked */
+@@ -1657,3 +1720,4 @@
+ 	    "swap_cancelled=%llu "
+ 	    "gpu_late_holds=%llu gpu_slow_ready=%llu scan_guard_timeouts=%llu "
++	    "scan_retries=%llu "
+ 	    "gpu_holds=%llu gpu_hold_timeouts=%llu gpu_drops=%llu empty_swaps=%llu empty_kept=%llu "
+@@ -1672,3 +1736,4 @@
+ 	    c.swapCancelled,
+ 	    c.gpuLateHolds, c.gpuSlowReady, c.scGuardTimeouts,
++	    c.scanRetries,
+ 	    c.gpuHolds, c.gpuHoldTimeouts, c.gpuDrops, c.emptySwaps, c.emptyKept,
+@@ -1788,3 +1853,4 @@
+ 	fPendAbs = mach_absolute_time();
+ 	fPendHinted = false;
++	fPendRetried = false;
+ 	__atomic_store_n(&fSwapNewest, get32(rec, 0x50), __ATOMIC_RELEASE);
+@@ -2875,4 +2941,6 @@
+ 	}
+-	if (sweet_board_raphael() && sweet_gpu_display_status(0, fCurEpoch) != 1) {
++	const int mapped = sweet_board_raphael() ? sweet_gpu_display_status(0, fCurEpoch) : 1;
++	if (mapped != 1) {
++		fScanGpuBusy = mapped == 0;
+ 		sweet_hold(s, false);
+ 		return false; /* no cache maintenance while a newer draw is still writing */
+@@ -2916,4 +2984,6 @@
+ 	if (sweet_board_raphael()) {
+-		if (sweet_gpu_display_status(0, fCurEpoch) != 1) {
++		const int ready = sweet_gpu_display_status(0, fCurEpoch);
++		if (ready != 1) {
++			fScanGpuBusy = ready == 0;
+ 			sweet_hold(s, false);
+ 			return false;
