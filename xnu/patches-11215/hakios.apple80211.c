@@ -31,6 +31,7 @@
  * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
@@ -231,7 +232,9 @@ _Static_assert(sizeof(struct apple80211_ssid) == 40 && offsetof(struct apple8021
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
-       EVENT_SCAN_DONE = 10, EVENT_DRIVER_AVAILABLE = 55 };
+       EVENT_SCAN_DONE = 10, EVENT_SCAN_CACHE_UPDATED = 15, EVENT_DRIVER_AVAILABLE = 55 };
+
+static void post(uint32_t code, const void *data, uint32_t length);
 
 struct apple80211_driver_available_data {
 	uint64_t event;
@@ -246,6 +249,8 @@ static const char interface_name[16] = "en0";   /* (bsd/dev/hakios.net.c makes o
 static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
+static uint64_t result_generation, result_published;
+static bool result_ready, result_reading;
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
 static uint32_t auth_lower, auth_upper;
 
@@ -327,6 +332,91 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	}
 	error = give(request, result, sizeof(*result));
 	kfree_data(result, sizeof(*result));
+	return error;
+}
+
+static void
+scan_publish(bool ready)
+{
+	lck_mtx_lock(&apple80211_lock);
+	result_generation++;
+	result_published = ready ? mach_absolute_time() : 0;
+	result_next = 0;
+	result_ready = ready;
+	result_reading = false;
+	lck_mtx_unlock(&apple80211_lock);
+}
+
+void
+hakios_apple80211_scan_clear(void)
+{
+	scan_publish(false);
+}
+
+/* Only advance on a successful copy. A scan may finish while copyout sleeps. */
+static int
+next_network(const struct apple80211req *request)
+{
+	struct hakios_sta_bss *bss;
+	uint64_t generation, published;
+	unsigned index;
+	bool notify = false;
+	int error;
+
+	if (request->req_data == USER_ADDR_NULL || request->req_len < offsetof(struct apple80211_scan_result, elements)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&apple80211_lock);
+	if (!result_ready || result_reading) {
+		error = result_ready ? EBUSY : EIO;
+		lck_mtx_unlock(&apple80211_lock);
+		return error;
+	}
+	result_reading = true;
+	generation = result_generation;
+	published = result_published;
+	index = result_next;
+	lck_mtx_unlock(&apple80211_lock);
+
+	bss = kalloc_data(sizeof(*bss), Z_WAITOK);
+	if (bss == NULL) {
+		error = ENOMEM;
+	} else {
+		bool there = hakios_sta_heard(index, bss);
+		lck_mtx_lock(&apple80211_lock);
+		if (generation != result_generation) {
+			there = false;
+		} else if (!there) {
+			result_ready = false;
+			notify = index != 0;
+		}
+		lck_mtx_unlock(&apple80211_lock);
+		if (there) {
+			/* The radio supplied age at scan completion, not at this later read. */
+			uint64_t ns;
+			absolutetime_to_nanoseconds(mach_absolute_time() - published, &ns);
+			uint64_t age = bss->age_ms + ns / 1000000;
+			bss->age_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
+			error = give_network(request, bss);
+		} else {
+			error = EIO;
+		}
+		kfree_data(bss, sizeof(*bss));
+	}
+	lck_mtx_lock(&apple80211_lock);
+	if (generation == result_generation) {
+		if (error == 0) {
+			result_next++;
+		}
+		result_reading = false;
+	} else {
+		notify = false;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	/* Notify once per nonempty list, after the reader has consumed it. Never rewind on EIO. */
+	if (notify && hakios_is_raphael()) {
+		post(EVENT_SCAN_CACHE_UPDATED, NULL, 0);
+	}
 	return error;
 }
 
@@ -442,22 +532,8 @@ get(struct apple80211req *request)
 		lck_mtx_unlock(&apple80211_lock);
 		return give(request, &answer, sizeof(answer));
 	}
-	case 11: {                              /* what the last scan heard, one access point a request; EIO: that was all */
-		struct hakios_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
-		unsigned index;
-		bool there;
-
-		if (bss == NULL) {
-			return ENOMEM;
-		}
-		lck_mtx_lock(&apple80211_lock);
-		index = result_next++;
-		lck_mtx_unlock(&apple80211_lock);
-		there = hakios_sta_heard(index, bss);
-		error = there ? give_network(request, bss) : EIO;
-		kfree_data(bss, sizeof(*bss));
-		return error;
-	}
+	case 11:
+		return next_network(request);
 	default:
 		break;
 	}
@@ -570,9 +646,6 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
-		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
-		lck_mtx_unlock(&apple80211_lock);
 		error = hakios_sta_ask_scan(what);
 	}
 out:
@@ -643,9 +716,6 @@ set_scan_multiple(const struct apple80211req *request, char *said, size_t said_s
 	    what->frequency_count == 0) {
 		error = EINVAL;
 	} else {
-		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
-		lck_mtx_unlock(&apple80211_lock);
 		error = hakios_sta_ask_scan(what);
 	}
 out:
@@ -769,6 +839,9 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return set_scan(request, said, said_size);
 	case 86:
 		return set_scan_multiple(request, said, said_size);
+	case 90:                                /* SCANCACHE_CLEAR */
+		hakios_apple80211_scan_clear();
+		return 0;
 	default:
 		return EOPNOTSUPP;
 	}
@@ -810,12 +883,13 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 	}
 	switch (event) {
 	case HAKIOS_STA_POWER:
+		if (!status) {
+			hakios_apple80211_scan_clear();
+		}
 		post(EVENT_POWER_CHANGED, NULL, 0);
 		break;
 	case HAKIOS_STA_SCAN_DONE:
-		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
-		lck_mtx_unlock(&apple80211_lock);
+		scan_publish(status == 0);
 		post(EVENT_SCAN_DONE, NULL, 0);
 		break;
 	case HAKIOS_STA_JOIN_DONE:

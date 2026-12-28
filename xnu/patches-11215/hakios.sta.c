@@ -142,10 +142,15 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&sta_lock);
 		} else if (do_scan) {
 			error = ops->scan(&scan);
+			/* Preserve the previous complete list until its replacement is ready to collect. */
+			hakios_apple80211_scan_clear();
 			lck_mtx_lock(&sta_lock);
 			heard_count = 0;
 			lck_mtx_unlock(&sta_lock);
-			ops->heard(heard_one, NULL);
+			/* A failed scan may have left the previous radio list intact. */
+			if (error == 0) {
+				ops->heard(heard_one, NULL);
+			}
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
 		}
 
@@ -172,6 +177,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 		}
 		heard_count = channel_count = 0;
 		lck_mtx_unlock(&sta_lock);
+		hakios_apple80211_scan_clear();
 		return;
 	}
 	if (heard == NULL) {

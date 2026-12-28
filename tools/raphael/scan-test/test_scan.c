@@ -18,13 +18,14 @@ typedef int errno_t;
 #define kfree_data(p, n) free(p)
 #define LCK_GRP_DECLARE(n, s) int n __attribute__((unused))
 #define LCK_MTX_DECLARE(n, g) int n
-#define lck_mtx_lock(p) ((void)(p))
-#define lck_mtx_unlock(p) ((void)(p))
+#define lck_mtx_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
+#define lck_mtx_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
 #define memset_s(p, cap, val, n) memset(p, val, n)
 #define strlcpy(d, s, n) snprintf(d, n, "%s", s)
 #define proc_selfname(d, n) snprintf(d, n, "host-test")
 #define __DECONST(t, p) ((t)(p))
-#define hakios_is_raphael() true
+static bool raphael = true;
+#define hakios_is_raphael() raphael
 #define KEV_VENDOR_APPLE 1
 #define KEV_IEEE80211_CLASS 6
 #ifndef EAUTH
@@ -34,9 +35,14 @@ struct kev_msg {
 	unsigned vendor_code, kev_class, kev_subclass, event_code;
 	struct { unsigned data_length; void *data_ptr; } dv[2];
 };
-static unsigned last_event;
-static void kev_post_msg(struct kev_msg *m) { last_event = m->event_code; }
+static unsigned last_event, updates;
+static uint64_t now_ns;
+static uint64_t mach_absolute_time(void) { return now_ns; }
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
+static void kev_post_msg(struct kev_msg *m);
 static size_t copied_in, copied_out;
+static int copy_error;
+static void (*during_copy)(void);
 static int copyin(user_addr_t p, void *out, size_t n) {
 	if (!p) return EFAULT;
 	memcpy(out, (void *)p, n);
@@ -45,12 +51,15 @@ static int copyin(user_addr_t p, void *out, size_t n) {
 }
 static int copyout(const void *in, user_addr_t p, size_t n) {
 	if (!p) return EFAULT;
+	if (during_copy) during_copy();
+	if (copy_error) return copy_error;
 	memcpy((void *)p, in, n);
 	copied_out = n;
 	return 0;
 }
 
 static unsigned scans;
+static unsigned ap_count = 1;
 static bool present = true;
 static struct hakios_sta_scan submitted;
 static struct hakios_sta_bss ap = {
@@ -60,8 +69,9 @@ static struct hakios_sta_bss ap = {
 bool hakios_sta_present(void) { return present; }
 int hakios_sta_ask_scan(const struct hakios_sta_scan *s) { submitted = *s; scans++; return 0; }
 bool hakios_sta_heard(unsigned index, struct hakios_sta_bss *b) {
-	if (index) return false;
+	if (index >= ap_count) return false;
 	*b = ap;
+	b->bssid[5] += index;
 	return true;
 }
 bool hakios_sta_powered(void) { return present; }
@@ -74,6 +84,18 @@ int hakios_sta_ask_leave(void) { return EOPNOTSUPP; }
 int hakios_sta_ask_power(bool on) { return EOPNOTSUPP; }
 
 #include "hakios.apple80211.c"
+
+static void kev_post_msg(struct kev_msg *m)
+{
+	assert(!apple80211_lock);
+	last_event = m->event_code;
+	if (last_event == 15) {
+		assert(m->kev_class == KEV_IEEE80211_CLASS && m->kev_subclass == 1);
+		assert(m->dv[0].data_length == 16 && !strcmp(m->dv[0].data_ptr, "en0"));
+		assert(!m->dv[1].data_length && !m->dv[1].data_ptr);
+		updates++;
+	}
+}
 
 static void put32(unsigned char *p, uint32_t n) { memcpy(p, &n, sizeof(n)); }
 static void put16(unsigned char *p, uint16_t n) { memcpy(p, &n, sizeof(n)); }
@@ -128,6 +150,100 @@ static void test_result(unsigned length, uint16_t room)
 	assert(copied_out == 1164);
 	for (unsigned i = 1164; i < sizeof(data); i++) assert(data[i] == 0xa5);
 	assert(hakios_apple80211_ioctl(SIOCGA80211, &req) == EIO); /* enumeration exhausted */
+}
+
+static void replace_scan(void)
+{
+	during_copy = NULL;
+	ap.bssid[5] = 9;
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+}
+
+static void test_scan_lifetime(void)
+{
+	struct apple80211_scan_result data = {0};
+	struct apple80211req req = {.req_type = 11, .req_data = (uintptr_t)&data, .req_len = sizeof(data)};
+	unsigned char ask[5528] = {0};
+	struct apple80211req scan = {.req_type = 10, .req_data = (uintptr_t)ask, .req_len = sizeof(ask)};
+	ap_count = 2;
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+	copy_error = EFAULT;
+	assert(get(&req) == EFAULT);
+	copy_error = 0;
+	assert(get(&req) == 0 && data.bssid[5] == 1);
+	assert(get(&req) == 0 && data.bssid[5] == 2);
+	assert(get(&req) == EIO && get(&req) == EIO);
+	assert(hakios_apple80211_ioctl(SIOCSA80211, &scan) == 0 && get(&req) == EIO);
+	scan.req_type = 86;
+	scan.req_len = sizeof(struct apple80211_scan_multiple_request);
+	assert(hakios_apple80211_ioctl(SIOCSA80211, &scan) == 0 && get(&req) == EIO);
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, ETIMEDOUT);
+	assert(last_event == 10 && get(&req) == EIO);
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+	during_copy = replace_scan;
+	assert(get(&req) == 0 && data.bssid[5] == 1);
+	assert(get(&req) == 0 && data.bssid[5] == 9);
+	hakios_apple80211_event(HAKIOS_STA_POWER, 0);
+	assert(get(&req) == EIO);
+	ap.bssid[5] = 1;
+	ap_count = 1;
+	puts("PASS: failed copies retry, failed scans and power-off invalidate, new results start at the first AP");
+}
+
+static void test_scan_cache_update(void)
+{
+	struct apple80211_scan_result data = {0};
+	struct apple80211req req = {.req_type = 11, .req_data = (uintptr_t)&data, .req_len = sizeof(data)};
+	struct apple80211req clear = {.req_type = 90};
+	unsigned before = updates;
+	ap_count = 0;
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+	assert(get(&req) == EIO && updates == before);
+	ap_count = 2;
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+	assert(get(&req) == 0 && last_event == 10);
+	assert(hakios_apple80211_ioctl(SIOCSA80211, &clear) == 0);
+	assert(get(&req) == EIO && updates == before);
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, ETIMEDOUT);
+	assert(get(&req) == EIO && updates == before);
+	for (int round = 0; round < 3; ++round) {
+		raphael = round != 1;
+		hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+		assert(get(&req) == 0 && data.bssid[5] == 1);
+		copy_error = EFAULT;
+		assert(get(&req) == EFAULT && updates == before);
+		copy_error = 0;
+		assert(get(&req) == 0 && data.bssid[5] == 2 && updates == before);
+		assert(get(&req) == EIO && get(&req) == EIO);
+		if (raphael) before++;
+		assert(updates == before && last_event == (raphael ? 15u : 10u));
+	}
+	ap_count = 1;
+	puts("PASS: Raphael-only cache update exactly once after a nonempty scan, outside the lock");
+}
+
+static void test_result_age(void)
+{
+	struct apple80211_scan_result data = {0};
+	struct apple80211req req = {.req_type = 11, .req_data = (uintptr_t)&data, .req_len = sizeof(data)};
+	unsigned char ask[5528] = {0};
+	struct apple80211req scan = {.req_type = 10, .req_data = (uintptr_t)ask, .req_len = sizeof(ask)};
+	ap_count = 2;
+	ap.age_ms = 21;
+	now_ns = 14000000000ull;
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+	assert(get(&req) == 0 && data.age_ms == 21);
+	assert(hakios_apple80211_ioctl(SIOCSA80211, &scan) == 0);
+	now_ns += 5000900000ull;
+	assert(get(&req) == 0 && data.bssid[5] == 2 && data.age_ms == 5021);
+	assert(ap.age_ms == 21);
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+	assert(get(&req) == 0 && data.age_ms == 21);
+	now_ns += (uint64_t)UINT32_MAX * 1000000;
+	assert(get(&req) == 0 && data.age_ms == UINT32_MAX);
+	ap.age_ms = 0;
+	ap_count = 1;
+	puts("PASS: queued scan preserves unread results; age follows elapsed time without wraparound");
 }
 
 static void test_join(unsigned length)
@@ -204,6 +320,9 @@ int main(void)
 	test_result(1164, 1024);
 	test_result(2264, 0);
 	test_result(2264, 2048);
+	test_scan_lifetime();
+	test_scan_cache_update();
+	test_result_age();
 	ap.elements_length = 1024;
 	test_result(2264, 1024);
 	test_join(592);

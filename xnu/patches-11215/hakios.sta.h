@@ -116,6 +116,7 @@ bool     hakios_sta_address(uint8_t *address);
 
 /* ---- the listener: bsd/dev/hakios.apple80211.c ---- */
 void     hakios_apple80211_event(enum hakios_sta_event event, int status);
+void     hakios_apple80211_scan_clear(void);                          /* invalidate before replacing the station list */
 void     hakios_apple80211_summary(void);                              /* what was asked in this run, to the log */
 #endif
 
